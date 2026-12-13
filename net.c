@@ -326,6 +326,7 @@ void net_handle_packet(uint8_t* packet, uint16_t length) {
 
     /* Handle ARP (Address Resolution Protocol) */
     if (raw_type == 0x0806) {
+        if (length < sizeof(eth_hdr_t) + sizeof(arp_hdr_t)) return;
         arp_hdr_t* arp = (arp_hdr_t*)(packet + sizeof(eth_hdr_t));
 
         /* UPDATE CACHE WITH SENDER'S INFO */
@@ -360,6 +361,14 @@ void net_handle_packet(uint8_t* packet, uint16_t length) {
         if (length < sizeof(eth_hdr_t) + sizeof(ipv4_hdr_t)) return;
         ipv4_hdr_t* ip = (ipv4_hdr_t*)(packet + sizeof(eth_hdr_t));
 
+        if ((ip->version_ihl >> 4) != 4) return;
+        uint16_t ip_header_len = (uint16_t)((ip->version_ihl & 0x0F) * 4);
+        uint16_t total_ip_len = ntohs(ip->total_len);
+        if (ip_header_len < sizeof(ipv4_hdr_t)) return;
+        if (total_ip_len < ip_header_len) return;
+        if ((uint32_t)sizeof(eth_hdr_t) + (uint32_t)total_ip_len > (uint32_t)length) return;
+        uint16_t ip_payload_len = total_ip_len - ip_header_len;
+
         /* Refresh ARP cache from incoming IPv4 frames so IRQ replies don't block on ARP */
         if (sOS_ip[0] != 0 && ip->src_ip[0] != 0 &&
             !(ip->src_ip[0] == 255 && ip->src_ip[1] == 255 && ip->src_ip[2] == 255 && ip->src_ip[3] == 255)) {
@@ -386,7 +395,7 @@ void net_handle_packet(uint8_t* packet, uint16_t length) {
             
             /* If it is an ICMP packet (Protocol 1) */
             if (ip->protocol == 1) {
-                int ip_header_len = (ip->version_ihl & 0x0F) * 4;
+                if (ip_payload_len < sizeof(icmp_hdr_t)) return;
                 icmp_hdr_t* icmp = (icmp_hdr_t*)((uint8_t*)ip + ip_header_len);
 
                 /* If it's an Echo Request (Type 8) */
@@ -395,7 +404,7 @@ void net_handle_packet(uint8_t* packet, uint16_t length) {
                     icmp->type = 0;
                     icmp->checksum = 0;
                     
-                    int icmp_data_len = ntohs(ip->total_len) - ip_header_len;
+                    int icmp_data_len = (int)ip_payload_len;
                     icmp->checksum = calculate_checksum(icmp, icmp_data_len);
 
                     /* 2. Swap IP Source & Destination */
@@ -419,36 +428,42 @@ void net_handle_packet(uint8_t* packet, uint16_t length) {
             
             /* If it is a UDP packet (Protocol 17) */
             else if (ip->protocol == 17) {
-                int ip_header_len = (ip->version_ihl & 0x0F) * 4;
+                if (ip_payload_len < sizeof(udp_hdr_t)) return;
                 udp_hdr_t* udp = (udp_hdr_t*)((uint8_t*)ip + ip_header_len);
 
-                /* [FIX ADDITION] Prevent UDP length underflow */
-                if (ntohs(udp->length) < sizeof(udp_hdr_t)) return;
+                /* Validate UDP length against header and IPv4 payload bounds */
+                uint16_t udp_len = ntohs(udp->length);
+                if (udp_len < sizeof(udp_hdr_t) || udp_len > ip_payload_len) return;
                 
                 uint16_t dst_port = ntohs(udp->dst_port);
-                uint16_t payload_len = ntohs(udp->length) - sizeof(udp_hdr_t);
+                uint16_t payload_len = udp_len - sizeof(udp_hdr_t);
                 uint8_t* payload = (uint8_t*)udp + sizeof(udp_hdr_t);
 
                 /* --- KERNEL DHCP CLIENT --- */
                 if (dst_port == 68) {
+                    const uint16_t dhcp_fixed_len = 240; /* BOOTP header + 4-byte magic cookie */
+                    if (payload_len < dhcp_fixed_len) return;
                     dhcp_t* dhcp = (dhcp_t*)payload;
-                    if (dhcp->op == 2 && dhcp->xid == dhcp_xid) { /* Boot Reply targeting us */
+                    if (dhcp->op == 2 && dhcp->xid == dhcp_xid && dhcp->magic == htonl(0x63825363)) { /* Boot Reply targeting us */
                         uint8_t msg_type = 0;
                         uint8_t server_ip[4] = {0};
                         
-                        /* Parse DHCP Options */
+                        /* Parse DHCP Options with strict bounds checks */
+                        int opt_max = (int)(payload_len - dhcp_fixed_len);
                         int opt_idx = 0;
-                        while (opt_idx < 64 && dhcp->options[opt_idx] != 255) {
+                        while (opt_idx < opt_max && dhcp->options[opt_idx] != 255) {
                             uint8_t opt = dhcp->options[opt_idx];
                             if (opt == 0) { opt_idx++; continue; } /* Padding */
+                            if (opt_idx + 1 >= opt_max) break;
                             uint8_t len = dhcp->options[opt_idx + 1];
+                            if (opt_idx + 2 + (int)len > opt_max) break;
                             
-                            if (opt == 53) msg_type = dhcp->options[opt_idx + 2];
-                            if (opt == 54) for(int k=0; k<4; k++) server_ip[k] = dhcp->options[opt_idx + 2 + k];
+                            if (opt == 53 && len >= 1) msg_type = dhcp->options[opt_idx + 2];
+                            if (opt == 54 && len >= 4) for(int k=0; k<4; k++) server_ip[k] = dhcp->options[opt_idx + 2 + k];
                             
-                            if (opt == 1) for(int k=0; k<4; k++) sOS_subnet[k] = dhcp->options[opt_idx + 2 + k];
-                            if (opt == 3) for(int k=0; k<4; k++) sOS_router[k] = dhcp->options[opt_idx + 2 + k];
-                            if (opt == 6) for(int k=0; k<4; k++) sOS_dns[k] = dhcp->options[opt_idx + 2 + k];
+                            if (opt == 1 && len >= 4) for(int k=0; k<4; k++) sOS_subnet[k] = dhcp->options[opt_idx + 2 + k];
+                            if (opt == 3 && len >= 4) for(int k=0; k<4; k++) sOS_router[k] = dhcp->options[opt_idx + 2 + k];
+                            if (opt == 6 && len >= 4) for(int k=0; k<4; k++) sOS_dns[k] = dhcp->options[opt_idx + 2 + k];
                             
                             opt_idx += 2 + len;
                         }
@@ -499,18 +514,17 @@ void net_handle_packet(uint8_t* packet, uint16_t length) {
             }
             /* --- MINIMAL TCP STATE MACHINE (Protocol 6) --- */
             else if (ip->protocol == 6) {
-                int ip_header_len = (ip->version_ihl & 0x0F) * 4;
+                if (ip_payload_len < sizeof(tcp_hdr_t)) return;
                 tcp_hdr_t* tcp = (tcp_hdr_t*)((uint8_t*)ip + ip_header_len);
                 
                 uint16_t dst_port = ntohs(tcp->dst_port);
                 uint16_t tcp_hdr_len = ((ntohs(tcp->flags_offset) >> 12) & 0x0F) * 4;
                 uint8_t flags = ntohs(tcp->flags_offset) & 0x3F;
 
-                /* [FIX ADDITION] Prevent TCP length underflow */
-                uint16_t total_ip_len = ntohs(ip->total_len);
-                if (total_ip_len < ip_header_len + tcp_hdr_len) return;
+                /* Validate TCP header length against minimum and IPv4 payload bounds */
+                if (tcp_hdr_len < sizeof(tcp_hdr_t) || tcp_hdr_len > ip_payload_len) return;
                 
-                uint16_t payload_len = ntohs(ip->total_len) - ip_header_len - tcp_hdr_len;
+                uint16_t payload_len = ip_payload_len - tcp_hdr_len;
                 uint8_t* payload = (uint8_t*)tcp + tcp_hdr_len;
 
                 /* Find matching socket */
