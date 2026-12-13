@@ -135,12 +135,15 @@ void fault_handler(registers_t *regs) {
     if (regs->int_no < 32) {
         // The CS register contains the privilege level in its 2 least significant bits.
         if ((regs->cs & 0x03) == 3) {
+            in_interrupt++;
             kprintf("\n[OS] User app crashed! (Ex %d: %s). Killing...\n", regs->int_no, exception_messages[regs->int_no]);
+            in_interrupt--;
             extern void kill_current_task();
             kill_current_task(); // Kills app and goes back to shell
             return;
         }
 
+        in_interrupt++;
         /* --- GRAPHICAL BSOD TRIGGER --- */
         if (is_graphics_mode) {
             is_gui_mode = 0;

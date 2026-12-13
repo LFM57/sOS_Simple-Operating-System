@@ -112,8 +112,10 @@ irq0:
     mov %ax, %fs
     mov %ax, %gs
 
+    incl in_interrupt
     push %esp           /* Argument for C */
     call timer_handler  
+    decl in_interrupt
     
     mov %eax, %esp      /* Restore stack pointer (no need for add $4, %esp) */
 
@@ -172,7 +174,9 @@ irq1:
     mov %ax, %fs
     mov %ax, %gs
 
+    incl in_interrupt
     call keyboard_handler
+    decl in_interrupt
 
     pop %gs
     pop %fs
@@ -197,7 +201,9 @@ irq_nic:
     mov %ax, %fs
     mov %ax, %gs
 
+    incl in_interrupt
     call e1000_handler
+    decl in_interrupt
 
     pop %gs
     pop %fs
@@ -223,7 +229,9 @@ irq4:
     mov %ax, %fs
     mov %ax, %gs
 
+    incl in_interrupt
     call serial_handler
+    decl in_interrupt
 
     pop %gs
     pop %fs
@@ -248,7 +256,9 @@ irq7:
     mov %ax, %fs
     mov %ax, %gs
 
+    incl in_interrupt
     call irq7_handler
+    decl in_interrupt
 
     pop %gs
     pop %fs
@@ -273,7 +283,9 @@ irq12:
     mov %ax, %fs
     mov %ax, %gs
 
+    incl in_interrupt
     call mouse_handler
+    decl in_interrupt
 
     pop %gs
     pop %fs
@@ -298,7 +310,9 @@ irq15:
     mov %ax, %fs
     mov %ax, %gs
 
+    incl in_interrupt
     call irq15_handler
+    decl in_interrupt
 
     pop %gs
     pop %fs

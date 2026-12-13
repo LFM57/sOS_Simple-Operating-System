@@ -560,6 +560,7 @@ void irq15_handler() {
 }
 
 volatile uint32_t timer_ticks = 0;
+volatile int in_interrupt = 0;
 void init_pit() {
     uint32_t divisor = 1193180 / 100;
     outb(0x43, 0x36);
