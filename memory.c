@@ -158,6 +158,10 @@ void init_heap() {
 }
 
 void* kmalloc(size_t size) {
+    if (size == 0) size = 16;
+    if (size > (size_t)-16) return NULL;
+    size = (size + 15) & ~(size_t)15;
+
     uint32_t eflags = irq_save_disable(); /* Disable interrupts safely */
     heap_block_t *curr = heap_head;
     while (curr != NULL) {
@@ -167,7 +171,7 @@ void* kmalloc(size_t size) {
         }
 
         if (curr->is_free && curr->size >= size) {
-            if (curr->size > size + sizeof(heap_block_t) + 4) {
+            if (curr->size - size >= sizeof(heap_block_t) + 16) {
                 heap_block_t *new_block = (heap_block_t*)((uint8_t*)curr + sizeof(heap_block_t) + size);
                 new_block->magic = HEAP_MAGIC;
                 new_block->is_free = 1; 
