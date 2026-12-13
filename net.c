@@ -30,6 +30,7 @@ typedef struct {
     uint8_t ip[4];
     uint8_t mac[6];
     int in_use;
+    uint32_t last_used;
 } arp_entry_t;
 
 arp_entry_t arp_cache[32];
@@ -37,6 +38,8 @@ arp_entry_t arp_cache[32];
 void arp_update(uint8_t* ip, uint8_t* mac) {
     /* Ignore 0.0.0.0 */
     if (ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0) return;
+
+    uint32_t now = timer_ticks;
     
     /* Update existing entry */
     for (int i = 0; i < 32; i++) {
@@ -44,6 +47,7 @@ void arp_update(uint8_t* ip, uint8_t* mac) {
             arp_cache[i].ip[0] == ip[0] && arp_cache[i].ip[1] == ip[1] &&
             arp_cache[i].ip[2] == ip[2] && arp_cache[i].ip[3] == ip[3]) {
             for(int j = 0; j < 6; j++) arp_cache[i].mac[j] = mac[j];
+            arp_cache[i].last_used = now;
             return;
         }
     }
@@ -53,9 +57,24 @@ void arp_update(uint8_t* ip, uint8_t* mac) {
             arp_cache[i].in_use = 1;
             for(int j = 0; j < 4; j++) arp_cache[i].ip[j] = ip[j];
             for(int j = 0; j < 6; j++) arp_cache[i].mac[j] = mac[j];
+            arp_cache[i].last_used = now;
             return;
         }
     }
+    /* Cache full: evict least-recently-used entry */
+    int evict_idx = 0;
+    uint32_t max_age = now - arp_cache[0].last_used;
+    for (int i = 1; i < 32; i++) {
+        uint32_t age = now - arp_cache[i].last_used;
+        if (age > max_age) {
+            max_age = age;
+            evict_idx = i;
+        }
+    }
+    arp_cache[evict_idx].in_use = 1;
+    for (int j = 0; j < 4; j++) arp_cache[evict_idx].ip[j] = ip[j];
+    for (int j = 0; j < 6; j++) arp_cache[evict_idx].mac[j] = mac[j];
+    arp_cache[evict_idx].last_used = now;
 }
 
 void arp_request(uint8_t* target_ip) {
@@ -101,9 +120,16 @@ int arp_resolve(uint8_t* dest_ip, uint8_t* out_mac) {
         if (arp_cache[i].in_use && 
             arp_cache[i].ip[0] == target_ip[0] && arp_cache[i].ip[1] == target_ip[1] &&
             arp_cache[i].ip[2] == target_ip[2] && arp_cache[i].ip[3] == target_ip[3]) {
+            arp_cache[i].last_used = timer_ticks;
             for(int j=0; j<6; j++) out_mac[j] = arp_cache[i].mac[j];
             return 1;
         }
+    }
+
+    /* Never enable interrupts or halt if called from an IRQ handler */
+    if (in_interrupt) {
+        arp_request(target_ip);
+        return 0;
     }
 
     /* 2. Not in cache: Send ARP Request and wait */
@@ -118,6 +144,7 @@ int arp_resolve(uint8_t* dest_ip, uint8_t* out_mac) {
             if (arp_cache[i].in_use && 
                 arp_cache[i].ip[0] == target_ip[0] && arp_cache[i].ip[1] == target_ip[1] &&
                 arp_cache[i].ip[2] == target_ip[2] && arp_cache[i].ip[3] == target_ip[3]) {
+                arp_cache[i].last_used = timer_ticks;
                 for(int j=0; j<6; j++) out_mac[j] = arp_cache[i].mac[j];
                 __asm__ volatile("push %0; popf" : : "r"(eflags));
                 return 1;
