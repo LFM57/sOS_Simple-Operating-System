@@ -1539,23 +1539,39 @@ int create_user_task(uint8_t* elf_buffer, uint32_t elf_size) {
 uint32_t sys_sbrk(int increment) {
     if (current_task == -1) return (uint32_t)-1;
     uint32_t old_break = tasks[current_task].prog_break;
+    if (old_break == 0) return (uint32_t)-1;
     if (increment == 0) return old_break;
+    if (increment < 0) return (uint32_t)-1;
 
-    uint32_t new_break = old_break + increment;
+    uint32_t new_break = old_break + (uint32_t)increment;
 
     /* [FIX ADDITION] Prevent user heap from growing into mapped windows or kernel space */
     if (new_break >= USER_WIN_MAP_BASE || new_break < old_break) {
         return (uint32_t)-1;
     }
 
+    uint32_t* pd = tasks[current_task].page_directory;
     uint32_t start_page = ((old_break - 1) / 4096) + 1;
     uint32_t end_page = (new_break - 1) / 4096;
     
     for (uint32_t i = start_page; i <= end_page; i++) {
         void* phys = pmm_alloc_page();
-        if (!phys) return (uint32_t)-1;
-        if (map_page_pd(tasks[current_task].page_directory, i * 4096, (uint32_t)phys, 0x07) < 0) {
+        if (!phys) {
+            for (uint32_t j = start_page; j < i; j++) {
+                uint32_t mapped_phys = virt_to_phys_pd(pd, j * 4096);
+                unmap_page_pd(pd, j * 4096);
+                if (mapped_phys) pmm_free_page((void*)mapped_phys);
+            }
+            return (uint32_t)-1;
+        }
+        for (int k = 0; k < 1024; k++) ((uint32_t*)phys)[k] = 0;
+        if (map_page_pd(pd, i * 4096, (uint32_t)phys, 0x07) < 0) {
             pmm_free_page(phys);
+            for (uint32_t j = start_page; j < i; j++) {
+                uint32_t mapped_phys = virt_to_phys_pd(pd, j * 4096);
+                unmap_page_pd(pd, j * 4096);
+                if (mapped_phys) pmm_free_page((void*)mapped_phys);
+            }
             return (uint32_t)-1;
         }
     }
