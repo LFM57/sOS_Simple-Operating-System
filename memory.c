@@ -39,16 +39,26 @@ void init_pmm(uint32_t ram_kb) {
 }
 
 void* pmm_alloc_page() {
+    uint32_t eflags = irq_save_disable();
     for (uint32_t i = 0; i < total_pages; i++) {
         if (!pmm_is_used(i)) {
             pmm_mark_used(i);
+            irq_restore(eflags);
             return (void*)(i * PAGE_SIZE);
         }
     }
+    irq_restore(eflags);
     return NULL; 
 }
 
-void pmm_free_page(void* ptr) { pmm_mark_free((uint32_t)ptr / PAGE_SIZE); }
+void pmm_free_page(void* ptr) {
+    if (!ptr) return;
+    uint32_t page = (uint32_t)ptr / PAGE_SIZE;
+    if (page >= total_pages) return;
+    uint32_t eflags = irq_save_disable();
+    pmm_mark_free(page);
+    irq_restore(eflags);
+}
 
 /* --- PAGING --- */
 uint32_t kernel_page_directory[1024] __attribute__((aligned(4096)));
@@ -230,16 +240,20 @@ void kfree(void* ptr) {
 }
 
 void get_pmm_stats(uint32_t* out_total_kb, uint32_t* out_used_kb, uint32_t* out_free_kb) {
+    uint32_t eflags = irq_save_disable();
     uint32_t used_pages = 0;
     for (uint32_t i = 0; i < total_pages; i++) {
         if (pmm_is_used(i)) used_pages++;
     }
-    if (out_total_kb) *out_total_kb = (total_pages * PAGE_SIZE) / 1024;
+    uint32_t pages = total_pages;
+    irq_restore(eflags);
+    if (out_total_kb) *out_total_kb = (pages * PAGE_SIZE) / 1024;
     if (out_used_kb) *out_used_kb = (used_pages * PAGE_SIZE) / 1024;
-    if (out_free_kb) *out_free_kb = ((total_pages > used_pages ? total_pages - used_pages : 0) * PAGE_SIZE) / 1024;
+    if (out_free_kb) *out_free_kb = ((pages > used_pages ? pages - used_pages : 0) * PAGE_SIZE) / 1024;
 }
 
 void get_heap_stats(uint32_t* out_total_bytes, uint32_t* out_used_bytes, uint32_t* out_free_bytes) {
+    uint32_t eflags = irq_save_disable();
     uint32_t total = KERNEL_HEAP_SIZE;
     uint32_t used = 0;
     uint32_t free_b = 0;
@@ -249,6 +263,7 @@ void get_heap_stats(uint32_t* out_total_bytes, uint32_t* out_used_bytes, uint32_
         else used += curr->size;
         curr = curr->next;
     }
+    irq_restore(eflags);
     if (out_total_bytes) *out_total_bytes = total;
     if (out_used_bytes) *out_used_bytes = used;
     if (out_free_bytes) *out_free_bytes = free_b;
