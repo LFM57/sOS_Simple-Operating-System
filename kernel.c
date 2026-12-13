@@ -3005,8 +3005,8 @@ int http_get(const char* host, uint16_t port, const char* path, uint8_t** out_da
     if (sock_idx == -1) return 0;
     
     extern socket_t sockets[];
-    /* Randomize local port slightly to prevent TIME_WAIT TCP conflicts on consecutive requests */
-    sockets[sock_idx].local_port = 55555 + (timer_ticks % 10000); 
+    /* Randomize local port within ephemeral range 49152..65151 to avoid uint16_t overflow */
+    sockets[sock_idx].local_port = (uint16_t)(49152 + (timer_ticks % 16000));
     for(int k=0; k<4; k++) sockets[sock_idx].remote_ip[k] = target_ip[k];
     sockets[sock_idx].remote_port = port; /* Direct port assignment */
     sockets[sock_idx].seq_num = timer_ticks * 100;
