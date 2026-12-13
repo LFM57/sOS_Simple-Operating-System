@@ -97,6 +97,7 @@ void set_kernel_stack(uint32_t stack);
 /* --- Memory --- */
 #define USER_WIN_MAP_BASE   0x0C000000U
 #define USER_WIN_MAP_STRIDE 0x00400000U
+#define KERNEL_STACK_SIZE   16384U
 
 extern uint32_t _kernel_end;
 extern uint32_t total_ram_kb;
@@ -104,6 +105,8 @@ extern uint32_t kernel_page_directory[1024];
 void init_pmm(uint32_t ram_kb);
 void* pmm_alloc_page();
 void pmm_free_page(void* ptr);
+void* alloc_kernel_stack(int task_id);
+void free_kernel_stack(void* stack_base);
 void init_paging();
 void init_heap();
 void* kmalloc(size_t size);

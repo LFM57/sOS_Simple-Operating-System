@@ -64,6 +64,9 @@ void pmm_free_page(void* ptr) {
 uint32_t kernel_page_directory[1024] __attribute__((aligned(4096)));
 #define NUM_IDENTITY_TABLES 16 /* Identity-maps 64 MB (16 * 4 MB = 64 MB) */
 uint32_t first_page_table[NUM_IDENTITY_TABLES][1024] __attribute__((aligned(4096)));
+#define KERNEL_KSTACK_BASE   0x12000000U
+#define KERNEL_KSTACK_STRIDE 0x00008000U /* 32 KB slot: 4 KB guard + 16 KB stack */
+uint32_t kstack_page_table[1024] __attribute__((aligned(4096)));
 
 void init_paging() {
     /* Offline kernel directory initialization in Supervisor mode (0x02) */
@@ -75,6 +78,9 @@ void init_paging() {
         }
         kernel_page_directory[t] = ((uint32_t)first_page_table[t]) | 0x03;
     }
+
+    for (int i = 0; i < 1024; i++) kstack_page_table[i] = 0;
+    kernel_page_directory[KERNEL_KSTACK_BASE >> 22] = ((uint32_t)kstack_page_table) | 0x03;
     
     uint32_t cr0;
     __asm__ volatile("mov %0, %%cr3":: "r"(kernel_page_directory));
@@ -129,6 +135,55 @@ uint32_t virt_to_phys_pd(uint32_t* pd, uint32_t virt) {
 
 int map_page(uint32_t virt, uint32_t phys) {
     return map_page_pd(kernel_page_directory, virt, phys, 0x03);
+}
+
+void* alloc_kernel_stack(int task_id) {
+    if (task_id < 0 || task_id >= MAX_TASKS) return NULL;
+    uint32_t slot_base = KERNEL_KSTACK_BASE + ((uint32_t)task_id * KERNEL_KSTACK_STRIDE);
+    uint32_t stack_base = slot_base + PAGE_SIZE; /* Guard page at slot_base remains unmapped */
+    uint32_t num_pages = KERNEL_STACK_SIZE / PAGE_SIZE;
+
+    unmap_page_pd(kernel_page_directory, slot_base);
+
+    for (uint32_t i = 0; i < num_pages; i++) {
+        void* phys = pmm_alloc_page();
+        if (!phys) {
+            for (uint32_t j = 0; j < i; j++) {
+                uint32_t v = stack_base + j * PAGE_SIZE;
+                uint32_t p = virt_to_phys_pd(kernel_page_directory, v);
+                unmap_page_pd(kernel_page_directory, v);
+                if (p) pmm_free_page((void*)p);
+            }
+            return NULL;
+        }
+        if (map_page_pd(kernel_page_directory, stack_base + i * PAGE_SIZE, (uint32_t)phys, 0x03) < 0) {
+            pmm_free_page(phys);
+            for (uint32_t j = 0; j < i; j++) {
+                uint32_t v = stack_base + j * PAGE_SIZE;
+                uint32_t p = virt_to_phys_pd(kernel_page_directory, v);
+                unmap_page_pd(kernel_page_directory, v);
+                if (p) pmm_free_page((void*)p);
+            }
+            return NULL;
+        }
+    }
+
+    return (void*)stack_base;
+}
+
+void free_kernel_stack(void* stack_base) {
+    if (!stack_base) return;
+    uint32_t base = (uint32_t)stack_base;
+    if (base < KERNEL_KSTACK_BASE || base >= KERNEL_KSTACK_BASE + (MAX_TASKS * KERNEL_KSTACK_STRIDE)) {
+        return;
+    }
+    uint32_t num_pages = KERNEL_STACK_SIZE / PAGE_SIZE;
+    for (uint32_t i = 0; i < num_pages; i++) {
+        uint32_t v = base + i * PAGE_SIZE;
+        uint32_t p = virt_to_phys_pd(kernel_page_directory, v);
+        unmap_page_pd(kernel_page_directory, v);
+        if (p) pmm_free_page((void*)p);
+    }
 }
 
 /* --- HEAP --- */

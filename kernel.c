@@ -307,9 +307,9 @@ static void idle_task_entry(void) {
 
 static void create_idle_task(void) {
     int id = IDLE_TASK_ID;
-    uint32_t* stack = (uint32_t*)pmm_alloc_page();
+    uint32_t* stack = (uint32_t*)alloc_kernel_stack(id);
     if (!stack) return;
-    uint32_t* top = (uint32_t*)((uint32_t)stack + 4096);
+    uint32_t* top = (uint32_t*)((uint32_t)stack + KERNEL_STACK_SIZE);
 
     *(--top) = 0x202;                /* EFLAGS (IF=1) */
     *(--top) = 0x08;                 /* CS (Kernel Code) */
@@ -321,7 +321,7 @@ static void create_idle_task(void) {
     *(--top) = 0x10; *(--top) = 0x10; *(--top) = 0x10; *(--top) = 0x10;
 
     tasks[id].esp = (uint32_t)top;
-    tasks[id].kernel_esp = (uint32_t)stack + 4096;
+    tasks[id].kernel_esp = (uint32_t)stack + KERNEL_STACK_SIZE;
     tasks[id].kernel_stack = (void*)stack;
     tasks[id].user_stack = NULL;
     tasks[id].code_page = NULL;
@@ -467,7 +467,7 @@ void cleanup_task_memory(int id) {
         if (tasks[id].code_page) pmm_free_page(tasks[id].code_page);
         if (tasks[id].user_stack) pmm_free_page(tasks[id].user_stack);
     }
-    if (tasks[id].kernel_stack) pmm_free_page(tasks[id].kernel_stack);
+    if (tasks[id].kernel_stack) free_kernel_stack(tasks[id].kernel_stack);
     
     tasks[id].code_page = NULL;
     tasks[id].user_stack = NULL;
@@ -503,13 +503,13 @@ void create_task(void (*entry_point)()) {
     irq_restore(eflags);
     if (id == -1) { kprintf("Error: Max threads reached.\n"); return; }
 
-    uint32_t* stack = (uint32_t*)pmm_alloc_page();
+    uint32_t* stack = (uint32_t*)alloc_kernel_stack(id);
     if (!stack) {
         tasks[id].state = 0;
         kprintf("Error: Out of memory.\n");
         return;
     }
-    uint32_t* top = (uint32_t*)((uint32_t)stack + 4096);
+    uint32_t* top = (uint32_t*)((uint32_t)stack + KERNEL_STACK_SIZE);
 
     *(--top) = 0x202;                
     *(--top) = 0x08;                 
@@ -521,7 +521,7 @@ void create_task(void (*entry_point)()) {
     *(--top) = 0x10; *(--top) = 0x10; *(--top) = 0x10; *(--top) = 0x10;
 
     tasks[id].esp = (uint32_t)top;
-    tasks[id].kernel_esp = (uint32_t)stack + 4096;
+    tasks[id].kernel_esp = (uint32_t)stack + KERNEL_STACK_SIZE;
     tasks[id].kernel_stack = (void*)stack;
     tasks[id].user_stack = NULL;
     tasks[id].code_page = NULL;
@@ -1378,13 +1378,13 @@ static int create_user_task_with_args(uint8_t* elf_buffer, uint32_t elf_size,
     if (id == -1) { kprintf("Error: Max threads reached.\n"); return -1; }
 
     /* 3. Allocation of system and user stacks */
-    uint32_t* kstack = (uint32_t*)pmm_alloc_page();
+    uint32_t* kstack = (uint32_t*)alloc_kernel_stack(id);
     uint32_t* ustack = (uint32_t*)pmm_alloc_page();
     
     /* 4. Creation and initialization of the task's page directory */
     uint32_t* pd = (uint32_t*)pmm_alloc_page();
     if (!kstack || !ustack || !pd) {
-        if (kstack) pmm_free_page(kstack);
+        if (kstack) free_kernel_stack(kstack);
         if (ustack) pmm_free_page(ustack);
         if (pd) pmm_free_page(pd);
         tasks[id].state = 0;
@@ -1489,7 +1489,7 @@ static int create_user_task_with_args(uint8_t* elf_buffer, uint32_t elf_size,
 
     /* 7. Prepare the kernel stack (starting context for IRET) */
     uint32_t user_esp = build_user_stack_args(ustack, ustack_virt, argc, args);
-    uint32_t* top = (uint32_t*)((uint32_t)kstack + 4096);
+    uint32_t* top = (uint32_t*)((uint32_t)kstack + KERNEL_STACK_SIZE);
 
     *(--top) = 0x23;                     
     *(--top) = user_esp;  
@@ -1501,7 +1501,7 @@ static int create_user_task_with_args(uint8_t* elf_buffer, uint32_t elf_size,
     *(--top) = 0x23; *(--top) = 0x23; *(--top) = 0x23; *(--top) = 0x23;
 
     tasks[id].esp = (uint32_t)top;
-    tasks[id].kernel_esp = (uint32_t)kstack + 4096;
+    tasks[id].kernel_esp = (uint32_t)kstack + KERNEL_STACK_SIZE;
     
     /*
      * prog_break (application heap limit): configured at the end
@@ -1676,17 +1676,17 @@ int sys_fork(syscall_frame_t* frame) {
         child->open_files[f].node = NULL;
     }
 
-    uint32_t* kstack = (uint32_t*)pmm_alloc_page();
+    uint32_t* kstack = (uint32_t*)alloc_kernel_stack(child_id);
     if (!kstack) {
         child->state = 0;
         return -1;
     }
     child->kernel_stack = (void*)kstack;
-    child->kernel_esp = (uint32_t)kstack + 4096;
+    child->kernel_esp = (uint32_t)kstack + KERNEL_STACK_SIZE;
 
     uint32_t* child_pd = (uint32_t*)pmm_alloc_page();
     if (!child_pd) {
-        pmm_free_page(kstack);
+        free_kernel_stack(kstack);
         child->kernel_stack = NULL;
         child->state = 0;
         return -1;
@@ -4850,14 +4850,14 @@ static int create_pipeline_stage_task(const char* stage_cmd, vfs_node_t* in_node
         return -1;
     }
 
-    uint32_t* stack = (uint32_t*)pmm_alloc_page();
+    uint32_t* stack = (uint32_t*)alloc_kernel_stack(id);
     if (!stack) {
         tasks[id].state = 0;
         kfree(args);
         return -1;
     }
 
-    uint32_t* top = (uint32_t*)((uint32_t)stack + 4096);
+    uint32_t* top = (uint32_t*)((uint32_t)stack + KERNEL_STACK_SIZE);
     *(--top) = (uint32_t)args;
     *(--top) = 0;
     *(--top) = 0x202;
@@ -4868,7 +4868,7 @@ static int create_pipeline_stage_task(const char* stage_cmd, vfs_node_t* in_node
     *(--top) = 0x10; *(--top) = 0x10; *(--top) = 0x10; *(--top) = 0x10;
 
     tasks[id].esp = (uint32_t)top;
-    tasks[id].kernel_esp = (uint32_t)stack + 4096;
+    tasks[id].kernel_esp = (uint32_t)stack + KERNEL_STACK_SIZE;
     tasks[id].kernel_stack = (void*)stack;
     tasks[id].user_stack = NULL;
     tasks[id].code_page = NULL;
