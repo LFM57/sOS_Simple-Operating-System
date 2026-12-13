@@ -767,7 +767,7 @@ static struct vfs_node* devfs_finddir(struct vfs_node* node, const char* name) {
     if (strcmp(name, "..") == 0) {
         return vfs_open("/", O_RDONLY);
     }
-    return devfs_open(name, O_RDWR);
+    return devfs_open(name, O_RDONLY);
 }
 
 static vfs_ops_t devfs_dir_ops = {
@@ -798,11 +798,27 @@ vfs_node_t* devfs_get_root(void) {
     return dev_node;
 }
 
+static int devfs_check_permissions(uint8_t sec_byte, uint32_t flags) {
+    uint32_t acc_mode = flags & 0x03;
+    int want_read = (acc_mode == O_RDONLY || acc_mode == O_RDWR);
+    int want_write = (acc_mode == O_WRONLY || acc_mode == O_RDWR || (flags & O_TRUNC) || (flags & O_APPEND));
+
+    if (want_read && !check_permission_byte(sec_byte, 0)) {
+        fs_error = FS_ERR_PERMISSION;
+        return 0;
+    }
+    if (want_write && !check_permission_byte(sec_byte, 1)) {
+        fs_error = FS_ERR_PERMISSION;
+        return 0;
+    }
+    return 1;
+}
+
 vfs_node_t* devfs_open(const char* dev_name, uint32_t flags) {
-    (void)flags;
     if (!dev_name || dev_name[0] == '\0') return NULL;
 
     if (strcmp(dev_name, "null") == 0) {
+        if (!devfs_check_permissions(0xF0, flags)) return NULL;
         vfs_node_t* node = (vfs_node_t*)kmalloc(sizeof(vfs_node_t));
         if (!node) return NULL;
         for (int i = 0; i < 64; i++) node->name[i] = 0;
@@ -817,6 +833,7 @@ vfs_node_t* devfs_open(const char* dev_name, uint32_t flags) {
         return node;
     }
     if (strcmp(dev_name, "zero") == 0) {
+        if (!devfs_check_permissions(0xF0, flags)) return NULL;
         vfs_node_t* node = (vfs_node_t*)kmalloc(sizeof(vfs_node_t));
         if (!node) return NULL;
         for (int i = 0; i < 64; i++) node->name[i] = 0;
@@ -832,10 +849,12 @@ vfs_node_t* devfs_open(const char* dev_name, uint32_t flags) {
     }
     if (strcmp(dev_name, "tty") == 0 || strcmp(dev_name, "console") == 0) {
         vfs_node_t* node = vfs_get_tty_node();
+        if (!devfs_check_permissions(node->sec_byte, flags)) return NULL;
         node->ref_count++;
         return node;
     }
     if (strcmp(dev_name, "eth0") == 0 || strcmp(dev_name, "net0") == 0) {
+        if (!devfs_check_permissions(0x70, flags)) return NULL;
         vfs_node_t* node = (vfs_node_t*)kmalloc(sizeof(vfs_node_t));
         if (!node) return NULL;
         for (int i = 0; i < 64; i++) node->name[i] = 0;
@@ -850,6 +869,7 @@ vfs_node_t* devfs_open(const char* dev_name, uint32_t flags) {
         return node;
     }
     if (strcmp(dev_name, "urandom") == 0 || strcmp(dev_name, "random") == 0) {
+        if (!devfs_check_permissions(0xF0, flags)) return NULL;
         vfs_node_t* node = (vfs_node_t*)kmalloc(sizeof(vfs_node_t));
         if (!node) return NULL;
         for (int i = 0; i < 64; i++) node->name[i] = 0;
