@@ -55,7 +55,9 @@ void lg_draw_line(lg_surface_t* s, int x0, int y0, int x1, int y1, unsigned int 
 
 void lg_draw_char(lg_surface_t* s, char c, int x, int y, unsigned int fg, unsigned int bg, int transparent) {
     if (!s || !s->pixels) return;
-    const unsigned char* glyph = font8x16[(unsigned char)c];
+    unsigned char idx = (unsigned char)c;
+    if (idx >= 128) idx = '?';
+    const unsigned char* glyph = font8x16[idx];
     for (int row = 0; row < 16; row++) {
         int py = y + row;
         if (py < 0 || py >= s->height) continue;
