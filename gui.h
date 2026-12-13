@@ -69,6 +69,7 @@ typedef struct window {
     uint8_t owner_uid;
     uint32_t* canvas;      /* Pixel buffer: width * height * 4 bytes (page-aligned) */
     void* canvas_alloc;    /* Raw kmalloc pointer for canvas */
+    void* mapped_canvas_alloc; /* Backing allocation currently mapped into user PD */
     uint32_t mapped_addr;  /* User-space virtual address if win_map()-ed */
     uint32_t mapped_pages; /* Number of 4KB pages mapped in user PD */
 

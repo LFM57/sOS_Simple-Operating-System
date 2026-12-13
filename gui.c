@@ -472,11 +472,20 @@ static int gui_map_canvas_into_task(window_t* win, uint32_t task_id) {
     uint32_t* pd = tasks[task_id].page_directory;
     uint32_t old_pages = win->mapped_pages;
 
+    /* Pre-verify all backing physical pages before mutating user page tables */
+    for (uint32_t p = 0; p < num_pages; p++) {
+        if (!virt_to_phys_pd(kernel_page_directory, (uint32_t)win->canvas + p * 4096U)) {
+            return -1;
+        }
+    }
+
     for (uint32_t p = 0; p < num_pages; p++) {
         uint32_t phys = virt_to_phys_pd(kernel_page_directory, (uint32_t)win->canvas + p * 4096U);
-        if (!phys || map_page_pd(pd, base + p * 4096U, phys, 0x07) < 0) {
-            for (uint32_t q = 0; q < p; q++) {
-                unmap_page_pd(pd, base + q * 4096U);
+        if (map_page_pd(pd, base + p * 4096U, phys, 0x07) < 0) {
+            if (old_pages == 0) {
+                for (uint32_t q = 0; q < p; q++) {
+                    unmap_page_pd(pd, base + q * 4096U);
+                }
             }
             return -1;
         }
@@ -551,6 +560,7 @@ int gui_create_window(const char* title, int x, int y, int w, int h, uint32_t fl
     }
     win->canvas = canvas;
     win->canvas_alloc = canvas_alloc;
+    win->mapped_canvas_alloc = NULL;
     win->mapped_addr = 0;
     win->mapped_pages = 0;
     win->dirty = 0;
@@ -655,14 +665,28 @@ int gui_present_window(int win_id, const uint32_t* buf, uint32_t owner_pid) {
 
 void* gui_map_window(int win_id, uint32_t owner_pid) {
     if (!is_gui_mode) return NULL;
+    uint32_t eflags = irq_save_disable();
     window_t* win = gui_get_window(win_id);
     if (!win || win->owner_pid != owner_pid || (win->flags & WIN_BUILTIN) || !win->canvas) {
+        irq_restore(eflags);
         return NULL;
     }
     if (gui_map_canvas_into_task(win, owner_pid) < 0) {
+        irq_restore(eflags);
         return NULL;
     }
-    return (void*)win->mapped_addr;
+    void* retired_alloc = NULL;
+    if (win->mapped_canvas_alloc && win->mapped_canvas_alloc != win->canvas_alloc) {
+        retired_alloc = win->mapped_canvas_alloc;
+    }
+    win->mapped_canvas_alloc = win->canvas_alloc;
+    void* mapped = (void*)win->mapped_addr;
+    irq_restore(eflags);
+
+    if (retired_alloc) {
+        kfree(retired_alloc);
+    }
+    return mapped;
 }
 
 int gui_invalidate_window(int win_id, int x, int y, int w, int h, uint32_t owner_pid) {
@@ -813,8 +837,11 @@ void gui_destroy_window(int win_id) {
     gui_unmap_window_from_task(win);
 
     void* old_canvas_alloc = win->canvas_alloc;
+    void* old_mapped_alloc = (win->mapped_canvas_alloc && win->mapped_canvas_alloc != old_canvas_alloc)
+                             ? win->mapped_canvas_alloc : NULL;
     win->canvas = NULL;
     win->canvas_alloc = NULL;
+    win->mapped_canvas_alloc = NULL;
     win->is_used = 0;
     win->dirty = 0;
     win->dirty_x = 0;
@@ -846,6 +873,9 @@ void gui_destroy_window(int win_id) {
 
     if (old_canvas_alloc) {
         kfree(old_canvas_alloc);
+    }
+    if (old_mapped_alloc) {
+        kfree(old_mapped_alloc);
     }
     wake_up(&gui_wait_queue);
 }
@@ -1692,8 +1722,9 @@ static void gui_resize_window(window_t* w, int new_x, int new_y, int new_w, int 
         w->width = new_w;
         w->height = new_h;
         w->dirty = 0;
-        if (w->mapped_addr != 0) {
-            gui_map_canvas_into_task(w, w->owner_pid);
+        /* Keep old mapped canvas alive until the app explicitly re-calls win_map() */
+        if (w->mapped_addr != 0 && w->mapped_canvas_alloc == old_canvas_alloc) {
+            old_canvas_alloc = NULL;
         }
         if (w == gui_terminal_window) {
             gui_terminal_after_resize();
