@@ -3199,6 +3199,834 @@ static void util_format_human_size(uint32_t kb, char* out) {
 
 static void execute_command_with_redirection(char* stage_cmd, int is_bg);
 
+static void cmd_su(const char* target_user) {
+    if (target_user == NULL) target_user = "root";
+    char real_pass[32]; uint8_t uid;
+    if (get_user_info(target_user, real_pass, &uid)) {
+        kprintf("Password: ");
+        char pass[32];
+        if (!kernel_gets(pass, 32, 1, 1)) {
+            return;
+        }
+        if (check_password(pass, real_pass)) {
+            current_uid = uid; custom_strcpy(current_user, target_user);
+            kprintf("Switched to user %s.\n", current_user);
+            
+            /* [FIX] Return to the root first to target the correct directory */
+            fs_cd("/");
+            
+            uint8_t prev_uid = current_uid;
+            current_uid = 0; /* Switch to Root for chown/chmod */
+            fs_chown("/home", 8);
+            fs_chmod("/home", 0x40);
+            current_uid = prev_uid;
+
+            if (current_uid != 0) {
+                char home_dir[64] = "/home/";
+                int hi = 6;
+                for (int i = 0; target_user[i] && hi < 60; i++) home_dir[hi++] = target_user[i];
+                home_dir[hi] = '\0';
+
+                current_uid = 0; /* Switch to Root for chown/chmod */
+                fs_chown(home_dir, uid);
+                fs_chmod(home_dir, 0x30);
+                current_uid = uid; /* Restores user original identity */
+                
+                fs_cd(home_dir); /* Move into his personal folder */
+            }
+        } else kprintf("su: Authentication failure\n");
+    } else kprintf("su: user %s does not exist\n", target_user);
+}
+
+static void cmd_userlist(const char* arg1, char* arg2) {
+    if (arg1 == NULL) {
+        kprintf("Usage: userlist <list|add|remove> [args]\n");
+        return;
+    }
+    
+    /* 1. ACTION: LIST */
+    if (strcmp(arg1, "list") == 0) {
+        uint8_t* buf; uint32_t size;
+        uint8_t old_uid = current_uid; current_uid = 0; /* Temporarly Root */
+        if (!fs_load_file("/passwd", &buf, &size)) {
+            kprintf("Error: Could not read /passwd\n"); current_uid = old_uid; return;
+        }
+        current_uid = old_uid;
+        
+        kprintf("UID | Username    | Password Details\n");
+        kprintf("------------------------------------\n");
+        uint32_t i = 0;
+        while (i < size) {
+            char u[32], p[32], id_str[8]; int ui=0, pi=0, idi=0;
+            while(i < size && buf[i] != ':' && buf[i] != '\n') { if(ui<31) u[ui++] = buf[i]; i++; } u[ui] = '\0';
+            if (i < size && buf[i] == ':') i++;
+            while(i < size && buf[i] != ':' && buf[i] != '\n') { if(pi<31) p[pi++] = buf[i]; i++; } p[pi] = '\0';
+            if (i < size && buf[i] == ':') i++;
+            while(i < size && buf[i] != '\n') { if(idi<7) id_str[idi++] = buf[i]; i++; } id_str[idi] = '\0';
+            if (i < size && buf[i] == '\n') i++;
+
+            if (ui == 0) continue;
+            
+            kprintf(" %s  | %s", id_str, u);
+            int len = 0; while(u[len]) len++;
+            for(int s = len; s < 11; s++) kprintf(" ");
+            
+            /* [SECURITY] Only Root can see the true hashes */
+            if (current_uid == 0) {
+                int dollar_idx = -1;
+                for (int k = 0; p[k]; k++) {
+                    if (p[k] == '$') { dollar_idx = k; break; }
+                }
+                
+                /* If a '$' separator is found, split and print Salt + Hash */
+                if (dollar_idx != -1) {
+                    p[dollar_idx] = '\0'; /* Split string in-place */
+                    char* salt = p;
+                    char* hash = &p[dollar_idx + 1];
+                    kprintf(" | Salt: %s | Hash: %s\n", salt, hash);
+                } else {
+                    /* For backwards compatibility with old unsalted passwords */
+                    kprintf(" | Salt: None     | Hash: %s [UNSALTED/INSECURE]\n", p);
+                }
+            }
+            else {
+                kprintf(" | [HIDDEN]\n");
+            }
+        }
+        kfree(buf);
+    }
+    /* 2. ACTION: ADD */
+    else if (strcmp(arg1, "add") == 0) {
+        if (current_uid != 0) { kprintf("Error: Operation not permitted.\n"); return; }
+        
+        /* Internal splitting of the argument (username / password) */
+        char* username = arg2; char* password = NULL;
+        if (username) {
+            char* p_pass = username;
+            while (*p_pass && *p_pass != ' ') p_pass++;
+            if (*p_pass == ' ') {
+                *p_pass = '\0'; p_pass++;
+                while (*p_pass && *p_pass == ' ') p_pass++;
+                if (*p_pass) password = p_pass;
+            }
+        }
+
+        if (!username || !password) { kprintf("Usage: userlist add <username> <password>\n"); return; }
+
+        /* Strict character validation to prevent injection */
+        char* check_u = username;
+        while (*check_u) {
+            if (*check_u == ':' || *check_u == '\n' || *check_u == '\r') {
+                kprintf("Error: Username contains invalid characters (':', '\\n', '\\r').\n");
+                return;
+            }
+            check_u++;
+        }
+
+        char* check_p = password;
+        while (*check_p) {
+            if (*check_p == ':' || *check_p == '\n' || *check_p == '\r') {
+                kprintf("Error: Password contains invalid characters (':', '\\n', '\\r').\n");
+                return;
+            }
+            check_p++;
+        }
+
+        /* Validation of the username length for FAT16 */
+        int u_len = 0;
+        while (username[u_len] != '\0') u_len++;
+        if (u_len > 8) {
+            kprintf("Error: Username is too long (max 8 characters allowed for FAT32 8.3 home folder).\n");
+            return;
+        }
+
+        /* Checks if user already exists */
+        char dummy_pass[32]; uint8_t dummy_id;
+        if (get_user_info(username, dummy_pass, &dummy_id)) {
+            kprintf("Error: User '%s' already exists.\n", username); return;
+        }
+
+        /* Searches for the next available UID */
+        uint8_t* buf; uint32_t size;
+        if (!fs_load_file("/passwd", &buf, &size)) { kprintf("Error: Could not read /passwd\n"); return; }
+        uint8_t max_uid = 0; uint32_t offset = 0;
+        while (offset < size) {
+            char u[32], p[32], id_str[8]; int ui=0, pi=0, idi=0;
+            while(offset < size && buf[offset] != ':' && buf[offset] != '\n') { if(ui<31) u[ui++] = buf[offset]; offset++; } u[ui] = '\0';
+            if (offset < size && buf[offset] == ':') offset++;
+            while(offset < size && buf[offset] != ':' && buf[offset] != '\n') { if(pi<31) p[pi++] = buf[offset]; offset++; } p[pi] = '\0';
+            if (offset < size && buf[offset] == ':') offset++;
+            while(offset < size && buf[offset] != '\n') { if(idi<7) id_str[idi++] = buf[offset]; offset++; } id_str[idi] = '\0';
+            if (offset < size && buf[offset] == '\n') offset++;
+            if (ui == 0) continue;
+            (void)u;
+            (void)p;
+            int uid = 0; for(int k=0; k<idi; k++) uid = uid*10 + (id_str[k]-'0');
+            if (uid > max_uid) max_uid = uid;
+        }
+        uint8_t new_uid = max_uid + 1;
+        if (new_uid >= 16) { kprintf("Error: Max 15 users supported (UID 1-15).\n"); kfree(buf); return; }
+
+        /* [UPDATED] Salt generation and salted, stretched password hashing */
+        char salt[9]; generate_salt(salt);
+        char hash_str[9]; hash_password_salted(password, salt, hash_str);
+        
+        /* Build the final format "salt$hash" (e.g. "a1b2c3d4$e5f6a7b8") */
+        char final_store[32];
+        int fs_idx = 0;
+        for(int k=0; salt[k]; k++) final_store[fs_idx++] = salt[k];
+        final_store[fs_idx++] = '$';
+        for(int k=0; hash_str[k]; k++) final_store[fs_idx++] = hash_str[k];
+        final_store[fs_idx] = '\0';
+
+        /* Creating new line in passwd */
+        char new_line[128]; int nl_len = 0;
+        char* u_ptr = username; while(*u_ptr) new_line[nl_len++] = *u_ptr++;
+        new_line[nl_len++] = ':';
+        /* [UPDATED] h_ptr now points to final_store ("salt$hash") instead of the raw hash */
+        char* h_ptr = final_store; while(*h_ptr) new_line[nl_len++] = *h_ptr++;
+        new_line[nl_len++] = ':';
+        if (new_uid >= 10) {
+            new_line[nl_len++] = (new_uid / 10) + '0';
+            new_line[nl_len++] = (new_uid % 10) + '0';
+        } else { new_line[nl_len++] = new_uid + '0'; }
+        new_line[nl_len++] = '\n'; new_line[nl_len] = '\0';
+
+        /* Secure allocation of size + 1 for the null terminator */
+        uint32_t new_size = size + nl_len;
+        uint8_t* new_buf = (uint8_t*)kmalloc(new_size + 1);
+        if (new_buf == NULL) {
+            kprintf("Error: Out of memory.\n");
+            kfree(buf);
+            return;
+        }
+        
+        for(uint32_t k=0; k<size; k++) new_buf[k] = buf[k];
+        for(int k=0; k<nl_len; k++) new_buf[size + k] = new_line[k];
+        new_buf[new_size] = '\0';
+
+        fs_write("/passwd", (const char*)new_buf);
+        kfree(buf); kfree(new_buf);
+
+        /* Automatic creation of Home folder */
+        char home_dir[64] = "/home/";
+        int hi = 6;
+        for (int i = 0; username[i] && hi < 60; i++) home_dir[hi++] = username[i];
+        home_dir[hi] = '\0';
+
+        fs_chown("/home", 8);
+        fs_chmod("/home", 0x40);
+        fs_mkdir(home_dir);
+        fs_chown(home_dir, new_uid);
+        fs_chmod(home_dir, 0x30); /* Standard 0x30 permissions */
+
+        kprintf("User '%s' (UID %d) added. Home directory %s created.\n", username, new_uid, home_dir);
+    }
+    /* 3. ACTION: REMOVE */
+    else if (strcmp(arg1, "remove") == 0) {
+        if (current_uid != 0) { kprintf("Error: Operation not permitted.\n"); return; }
+        char* target = arg2;
+        if (!target) { kprintf("Usage: userlist remove <username>\n"); return; }
+        if (strcmp(target, "root") == 0) { kprintf("Error: Cannot remove root user.\n"); return; }
+
+        uint8_t* buf; uint32_t size;
+        if (!fs_load_file("/passwd", &buf, &size)) { kprintf("Error: Could not read /passwd\n"); return; }
+
+        uint8_t* new_buf = (uint8_t*)kmalloc(size + 1);
+        if (!new_buf) { kprintf("Error: Out of memory.\n"); kfree(buf); return; }
+        uint32_t new_size = 0; uint32_t offset = 0; int found = 0;
+
+        while (offset < size) {
+            uint32_t line_start = offset;
+            char u[32]; int ui=0;
+            while(offset < size && buf[offset] != ':' && buf[offset] != '\n') { if(ui<31) u[ui++] = buf[offset]; offset++; } u[ui] = '\0';
+            while(offset < size && buf[offset] != '\n') offset++;
+            if (offset < size && buf[offset] == '\n') offset++;
+            uint32_t line_end = offset;
+
+            if (ui == 0) continue;
+            if (strcmp(u, target) == 0) { found = 1; continue; } /* We skip this line */
+
+            for(uint32_t k=line_start; k<line_end; k++) new_buf[new_size++] = buf[k];
+        }
+
+        if (!found) {
+            kprintf("Error: User '%s' not found.\n", target);
+            kfree(buf); kfree(new_buf); return;
+        }
+
+        new_buf[new_size] = '\0';
+        fs_write("/passwd", (const char*)new_buf);
+        kfree(buf); kfree(new_buf);
+
+        kprintf("User '%s' removed from /passwd.\n", target);
+
+        if (strcmp(target, current_user) == 0) {
+            logout_and_login("\nYour account has been deleted, please log into an existing one.");
+            return;
+        }
+    }
+}
+
+static void cmd_nano(const char* arg1) {
+    if (arg1 != NULL) {
+        char nano_file[256];
+        int k = 0;
+        while (arg1[k] && k < (int)sizeof(nano_file) - 1) { nano_file[k] = arg1[k]; k++; }
+        nano_file[k] = '\0';
+        run_nano(nano_file);
+    } else if (current_task >= 0 && tasks[current_task].open_files[0].is_used &&
+               tasks[current_task].open_files[0].node != NULL &&
+               tasks[current_task].open_files[0].node != vfs_get_tty_node()) {
+        run_nano("piped.txt");
+    } else {
+        kprintf("Usage: nano <file>\n");
+    }
+}
+
+static void cmd_hex(const char* arg1) {
+    if (arg1 != NULL) {
+        char hex_file[256];
+        int k = 0;
+        while (arg1[k] && k < (int)sizeof(hex_file) - 1) { hex_file[k] = arg1[k]; k++; }
+        hex_file[k] = '\0';
+        run_hexdump(hex_file);
+    } else {
+        kprintf("Usage: hex <filename>\n");
+    }
+}
+
+static void cmd_passwd(char* arg1) {
+    char* target = arg1;
+    if (target == NULL) {
+        target = current_user; /* Default: current user */
+    }
+    
+    /* [SECURITY] A non-root user cannot target an other account */
+    if (current_uid != 0 && strcmp(target, current_user) != 0) {
+        kprintf("Error: Operation not permitted.\n");
+        return;
+    }
+    
+    /* 1. If we are not root, we first need the CURRENT password */
+    if (current_uid != 0) {
+        char real_pass[32]; uint8_t dummy_uid;
+        if (get_user_info(current_user, real_pass, &dummy_uid)) {
+            kprintf("Current password: ");
+            char pass[32];
+            if (!kernel_gets(pass, 32, 1, 1)) {
+                return;
+            }
+            if (!check_password(pass, real_pass)) {
+                kprintf("passwd: Authentication failure\n");
+                return;
+            }
+        } else {
+            kprintf("Error: Could not retrieve current user info.\n");
+            return;
+        }
+    }
+    
+    /* 2. NEW password input */
+    kprintf("New password: ");
+    char new_pass[32];
+    if (!kernel_gets(new_pass, 32, 1, 1)) {
+        return;
+    }
+    
+    /* 3. Security Check */
+    kprintf("Retype new password: ");
+    char re_pass[32];
+    if (!kernel_gets(re_pass, 32, 1, 1)) {
+        return;
+    }
+    
+    if (strcmp(new_pass, re_pass) != 0) {
+        kprintf("Error: Passwords do not match.\n");
+        return;
+    }
+    
+    /* 4. [UPDATED] Salted and stretched hash calculation and write */
+    char salt[9]; generate_salt(salt);
+    char hash_str[9]; hash_password_salted(new_pass, salt, hash_str);
+    
+    /* Build the final format "salt$hash" (e.g. "a1b2c3d4$e5f6a7b8") */
+    char final_store[32];
+    int fs_idx = 0;
+    for(int k=0; salt[k]; k++) final_store[fs_idx++] = salt[k];
+    final_store[fs_idx++] = '$';
+    for(int k=0; hash_str[k]; k++) final_store[fs_idx++] = hash_str[k];
+    final_store[fs_idx] = '\0';
+    
+    /* Save the updated "salt$hash" string to /passwd */
+    if (update_user_password(target, final_store)) {
+        kprintf("passwd: password updated successfully.\n");
+    } else {
+        kprintf("Error: User '%s' not found.\n", target);
+    }
+}
+
+static void cmd_wget(char* arg1, const char* arg2) {
+    if (!arg1 || !arg2) {
+        kprintf("Usage: wget <http://domain.com:port/path> <out.txt>\n");
+        return;
+    }
+
+    char* url = arg1;
+    if (url[0] == 'h' && url[1] == 't' && url[2] == 't' && url[3] == 'p' && 
+        url[4] == 's' && url[5] == ':' && url[6] == '/' && url[7] == '/') {
+        kprintf("Error: HTTPS is not supported. Please use HTTP URLs.\n");
+        if (ota_in_progress) ota_error_occurred = 1;
+        return;
+    }
+    
+    if (url[0] == 'h' && url[1] == 't' && url[2] == 't' && url[3] == 'p' && 
+        url[4] == ':' && url[5] == '/' && url[6] == '/') {
+        url += 7;
+    }
+
+    char host[64] = {0}; char path[128] = {0};
+    int i = 0;
+    while (url[i] && url[i] != '/' && i < 63) { host[i] = url[i]; i++; }
+    host[i] = '\0';
+    
+    if (url[i] == '/') {
+        int j = 0;
+        while (url[i] && j < 127) path[j++] = url[i++];
+        path[j] = '\0';
+    } else { 
+        path[0] = '/'; path[1] = '\0'; 
+    }
+
+    /* Extract optional port (e.g. host:8080) */
+    uint16_t port = 80;
+    for (int k = 0; host[k] != '\0'; k++) {
+        if (host[k] == ':') {
+            host[k] = '\0'; /* Split string at colon */
+            port = 0;
+            int p_idx = k + 1;
+            while (host[p_idx] >= '0' && host[p_idx] <= '9') {
+                port = port * 10 + (host[p_idx] - '0');
+                p_idx++;
+            }
+            break;
+        }
+    }
+
+    kprintf("Downloading from %s:%d%s...\n", host, port, path);
+    
+    uint8_t* dl_data = NULL;
+    uint32_t dl_size = 0;
+    
+    if (http_get(host, port, path, &dl_data, &dl_size)) {
+        if (ota_in_progress) {
+            /* AUTOMATIC SIGNATURE VERIFICATION FOR DOWNLOADED UPDATE FILES */
+            char sig_path[160];
+            custom_strcpy(sig_path, path);
+            int sp_len = 0;
+            while (sig_path[sp_len]) sp_len++;
+            if (sp_len + 4 < (int)sizeof(sig_path)) {
+                sig_path[sp_len++] = '.';
+                sig_path[sp_len++] = 's';
+                sig_path[sp_len++] = 'i';
+                sig_path[sp_len++] = 'g';
+                sig_path[sp_len] = '\0';
+            }
+            
+            uint8_t* sig_data = NULL;
+            uint32_t sig_len = 0;
+            kprintf("[+] Fetching signature from %s:%d%s...\n", host, port, sig_path);
+            int got_sig = http_get(host, port, sig_path, &sig_data, &sig_len);
+            if (!got_sig) {
+                /* Try alternate signature replacing extension (e.g. /kernel.bin -> /kernel.sig) */
+                char alt_sig[160];
+                custom_strcpy(alt_sig, path);
+                int dot_pos = -1;
+                for (int d = 0; alt_sig[d] != '\0'; d++) {
+                    if (alt_sig[d] == '.') dot_pos = d;
+                    else if (alt_sig[d] == '/') dot_pos = -1;
+                }
+                if (dot_pos > 0) {
+                    alt_sig[dot_pos] = '\0';
+                    int ap_len = dot_pos;
+                    alt_sig[ap_len++] = '.';
+                    alt_sig[ap_len++] = 's';
+                    alt_sig[ap_len++] = 'i';
+                    alt_sig[ap_len++] = 'g';
+                    alt_sig[ap_len] = '\0';
+                    kprintf("[+] Trying alternate signature %s:%d%s...\n", host, port, alt_sig);
+                    got_sig = http_get(host, port, alt_sig, &sig_data, &sig_len);
+                }
+            }
+            
+            if (!got_sig) {
+                if (!ota_force_mode) {
+                    kprintf("\n\033[31mCRITICAL ERROR: Signature missing for %s! Aborting to prevent corruption.\033[0m\n", path);
+                    kfree(dl_data);
+                    ota_error_occurred = 1;
+                    return;
+                }
+                kprintf("\n\033[33m[WARNING] Signature missing for %s! Proceeding anyway (--force).\033[0m\n", path);
+            } else {
+                /* Strip trailing newline or carriage return */
+                while (sig_len > 0 && (sig_data[sig_len - 1] == '\r' || sig_data[sig_len - 1] == '\n' || sig_data[sig_len - 1] == ' ')) {
+                    sig_len--;
+                }
+                if (sig_len != 64) {
+                    if (!ota_force_mode) {
+                        kprintf("\n\033[31mCRITICAL ERROR: Invalid signature length (%d) for %s! Expected 64.\033[0m\n", sig_len, path);
+                        kfree(sig_data);
+                        kfree(dl_data);
+                        ota_error_occurred = 1;
+                        return;
+                    }
+                    kprintf("\n\033[33m[WARNING] Invalid signature length (%d) for %s! Proceeding anyway (--force).\033[0m\n", sig_len, path);
+                } else {
+                    uint8_t mac[32];
+                    const uint8_t key[] = "sOS_super_secret_ota_key_2024";
+                    hmac_sha256(key, 29, dl_data, dl_size, mac);
+                    char mac_hex[65];
+                    bin_to_hex(mac, 32, mac_hex);
+                    
+                    int match = 1;
+                    for (int j = 0; j < 64; j++) {
+                        if (mac_hex[j] != sig_data[j]) { match = 0; break; }
+                    }
+                    
+                    if (!match) {
+                        if (!ota_force_mode) {
+                            kprintf("\n\033[31mCRITICAL ERROR: Signature mismatch for %s! File is corrupt or tampered with.\033[0m\n", path);
+                            kfree(sig_data);
+                            kfree(dl_data);
+                            ota_error_occurred = 1;
+                            return;
+                        }
+                        kprintf("\n\033[33m[WARNING] Signature mismatch for %s! Proceeding anyway (--force).\033[0m\n", path);
+                    } else {
+                        kprintf("[+] Signature verified successfully for %s!\n", path);
+                    }
+                }
+                kfree(sig_data);
+            }
+        }
+        
+        kprintf("Saving %d bytes to '%s'...\n", dl_size, arg2);
+        extern int fs_write_bin(const char*, uint8_t*, uint32_t);
+        if (fs_write_bin(arg2, dl_data, dl_size)) {
+            kprintf("Success! Saved '%s'.\n", arg2);
+        } else {
+            kprintf("Error: File system write failed for '%s'.\n", arg2);
+            if (ota_in_progress) ota_error_occurred = 1;
+        }
+        kfree(dl_data);
+    } else {
+        kprintf("Error: Download failed or timeout for %s.\n", path);
+        if (ota_in_progress) ota_error_occurred = 1;
+    }
+}
+
+static void cmd_update(char* arg1, char* arg2, char* arg_rest) {
+    if (current_uid != 0) {
+        kprintf("Error: Operation not permitted.\n");
+        return;
+    }
+
+    int force_update = 0;
+    char* server_arg = NULL;
+    char* inst_arg = NULL;
+
+    if (arg1 && (strcmp(arg1, "-f") == 0 || strcmp(arg1, "--force") == 0)) {
+        force_update = 1;
+        server_arg = arg2;
+        inst_arg = arg_rest;
+    } else if (arg2 && (strcmp(arg2, "-f") == 0 || strcmp(arg2, "--force") == 0)) {
+        force_update = 1;
+        server_arg = arg1;
+    } else {
+        server_arg = arg1;
+        inst_arg = arg2;
+    }
+
+    if (!server_arg) {
+        kprintf("Usage: sudo update [-f|--force] <server_ip:port> [instruction_file]\n");
+        kprintf("Example: sudo update 10.0.2.2:8080\n");
+        return;
+    }
+
+    kprintf("========================================\n");
+    kprintf("       sOS Over-The-Air Update          \n");
+    kprintf("========================================\n");
+
+    /* Parse host and optional port from server_arg (e.g. 10.0.2.2:8080) */
+    char host[64];
+    uint16_t port = 80;
+    int idx = 0;
+    while (server_arg[idx] && server_arg[idx] != ':' && server_arg[idx] != ' ' && idx < 63) {
+        host[idx] = server_arg[idx];
+        idx++;
+    }
+    host[idx] = '\0';
+    if (server_arg[idx] == ':') {
+        idx++;
+        port = 0;
+        while (server_arg[idx] >= '0' && server_arg[idx] <= '9') {
+            port = port * 10 + (server_arg[idx] - '0');
+            idx++;
+        }
+    }
+
+    /* Save to global OTA state for variable expansion during command execution */
+    custom_strcpy(ota_server_str, server_arg);
+    custom_strcpy(ota_server_host, host);
+    ota_server_port = port;
+
+    /* Target instructions file */
+    char inst_file[64];
+    char sig_file[64];
+    if (inst_arg) {
+        if (inst_arg[0] == '/') {
+            custom_strcpy(inst_file, inst_arg);
+        } else {
+            inst_file[0] = '/';
+            custom_strcpy(&inst_file[1], inst_arg);
+        }
+        custom_strcpy(sig_file, inst_file);
+        int sl = 0; while (sig_file[sl]) sl++;
+        sig_file[sl++] = '.'; sig_file[sl++] = 's'; sig_file[sl++] = 'i'; sig_file[sl++] = 'g'; sig_file[sl] = '\0';
+    } else {
+        custom_strcpy(inst_file, "/uinstruct");
+        custom_strcpy(sig_file, "/uinstruct.sig");
+    }
+
+    uint8_t* sig_data = NULL;
+    uint32_t sig_len = 0;
+    kprintf("[1/3] Fetching update instructions signature from %s:%d...\n", host, port);
+    int got_sig = http_get(host, port, sig_file, &sig_data, &sig_len);
+    if (!got_sig && !inst_arg) {
+        /* Fallback to /uintruct.sig */
+        custom_strcpy(inst_file, "/uintruct");
+        custom_strcpy(sig_file, "/uintruct.sig");
+        got_sig = http_get(host, port, sig_file, &sig_data, &sig_len);
+    }
+
+    /* If instructions file signature is not found, check for legacy kernel.sig update */
+    if (!got_sig) {
+        if (http_get(host, port, "/kernel.sig", &sig_data, &sig_len)) {
+            kprintf("[INFO] No uinstruct found. Falling back to legacy kernel update...\n");
+            while (sig_len > 0 && (sig_data[sig_len - 1] == '\r' || sig_data[sig_len - 1] == '\n' || sig_data[sig_len - 1] == ' ')) {
+                sig_len--;
+            }
+            if (sig_len != 64) {
+                kprintf("Error: Invalid signature length (%d bytes). Expected exactly 64.\n", sig_len);
+                kfree(sig_data);
+                return;
+            }
+            uint8_t* bin_data = NULL;
+            uint32_t bin_len = 0;
+            kprintf("[2/4] Downloading kernel.bin...\n");
+            if (!http_get(host, port, "/kernel.bin", &bin_data, &bin_len)) {
+                kprintf("Error: Could not download /kernel.bin from %s:%d\n", host, port);
+                kfree(sig_data);
+                return;
+            }
+            kprintf("[3/4] Verifying cryptographic signature...\n");
+            uint8_t mac[32];
+            const uint8_t key[] = "sOS_super_secret_ota_key_2024";
+            hmac_sha256(key, 29, bin_data, bin_len, mac);
+            char mac_hex[65];
+            bin_to_hex(mac, 32, mac_hex);
+            int match = 1;
+            for (int j = 0; j < 64; j++) {
+                if (mac_hex[j] != sig_data[j]) { match = 0; break; }
+            }
+            if (!match) {
+                if (!force_update) {
+                    kprintf("\n\033[31mCRITICAL ERROR: Signature mismatch! Update rejected.\033[0m\n");
+                    kfree(sig_data); kfree(bin_data);
+                    return;
+                }
+                kprintf("\n\033[33m[WARNING] Signature mismatch! Proceeding anyway (--force).\033[0m\n");
+            }
+            kprintf("[4/4] Flashing new kernel to disk...\n");
+            extern int fs_write_bin(const char*, uint8_t*, uint32_t);
+            if (fs_write_bin("/kernel.bin", bin_data, bin_len)) {
+                kprintf("\033[32mSuccess! Firmware verified and updated.\033[0m\n");
+                kprintf("\nRebooting system in 5 seconds...\n");
+                extern void fs_touch(const char*);
+                fs_touch("/updt.flg");
+                uint32_t start_wait = timer_ticks;
+                while(timer_ticks < start_wait + 500) { __asm__ volatile("hlt"); }
+                outb(0x64, 0xFE);
+                while(1) { __asm__ volatile("cli; hlt"); }
+            } else {
+                kprintf("Error: Failed to write kernel to disk.\n");
+            }
+            kfree(sig_data); kfree(bin_data);
+            return;
+        } else {
+            kprintf("Error: Could not download %s from %s:%d\n", sig_file, host, port);
+            return;
+        }
+    }
+
+    /* Modern OTA update flow via uinstruct */
+    while (sig_len > 0 && (sig_data[sig_len - 1] == '\r' || sig_data[sig_len - 1] == '\n' || sig_data[sig_len - 1] == ' ')) {
+        sig_len--;
+    }
+    if (sig_len != 64) {
+        kprintf("Error: Invalid signature length (%d bytes). Expected exactly 64.\n", sig_len);
+        kfree(sig_data);
+        return;
+    }
+
+    uint8_t* inst_data = NULL;
+    uint32_t inst_len = 0;
+    kprintf("[2/3] Downloading %s...\n", inst_file);
+    if (!http_get(host, port, inst_file, &inst_data, &inst_len)) {
+        kprintf("Error: Could not download %s from %s:%d\n", inst_file, host, port);
+        kfree(sig_data);
+        return;
+    }
+
+    kprintf("[3/3] Verifying instructions cryptographic signature...\n");
+    uint8_t mac[32];
+    const uint8_t key[] = "sOS_super_secret_ota_key_2024";
+    hmac_sha256(key, 29, inst_data, inst_len, mac);
+    char mac_hex[65];
+    bin_to_hex(mac, 32, mac_hex);
+
+    int match = 1;
+    for (int j = 0; j < 64; j++) {
+        if (mac_hex[j] != sig_data[j]) { match = 0; break; }
+    }
+
+    if (!match) {
+        if (!force_update) {
+            kprintf("\n\033[31mCRITICAL ERROR: Signature mismatch on %s! Update rejected.\033[0m\n", inst_file);
+            kprintf("The instructions file is corrupt, unsigned, or has been tampered with.\n");
+            kfree(sig_data);
+            kfree(inst_data);
+            return;
+        }
+        kprintf("\n\033[33m[WARNING] Signature mismatch! Proceeding anyway (--force).\033[0m\n");
+    } else {
+        kprintf("[+] Instructions signature verified successfully.\n");
+    }
+    kfree(sig_data);
+
+    char* inst_str = (char*)kmalloc(inst_len + 1);
+    if (!inst_str) {
+        kprintf("Error: Out of memory for instructions.\n");
+        kfree(inst_data);
+        return;
+    }
+    for (uint32_t i = 0; i < inst_len; i++) inst_str[i] = (char)inst_data[i];
+    inst_str[inst_len] = '\0';
+    kfree(inst_data);
+
+    kprintf("\n========================================\n");
+    kprintf("     Executing Update Instructions      \n");
+    kprintf("========================================\n");
+
+    ota_in_progress = 1;
+    ota_force_mode = force_update;
+    ota_error_occurred = 0;
+
+    int cmd_count = 0;
+    int error = 0;
+    char* p = inst_str;
+
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ';') p++;
+        if (*p == '\0') break;
+
+        if (*p == '#' || (*p == '/' && *(p + 1) == '/')) {
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+
+        char single_cmd[256];
+        int c_idx = 0;
+        while (*p != '\0' && *p != ';' && *p != '\n' && *p != '\r') {
+            if (c_idx < 255) single_cmd[c_idx++] = *p;
+            p++;
+        }
+        single_cmd[c_idx] = '\0';
+
+        while (c_idx > 0 && (single_cmd[c_idx - 1] == ' ' || single_cmd[c_idx - 1] == '\t')) {
+            single_cmd[--c_idx] = '\0';
+        }
+        if (c_idx == 0) continue;
+
+        /* Variable substitution: replace [ip], [server], $IP, $SERVER with ota_server_str */
+        char expanded_cmd[256];
+        int e_idx = 0;
+        for (int i = 0; single_cmd[i] != '\0' && e_idx < 255; ) {
+            if (single_cmd[i] == '[' && (
+                (single_cmd[i+1] == 'i' || single_cmd[i+1] == 'I') &&
+                (single_cmd[i+2] == 'p' || single_cmd[i+2] == 'P') &&
+                single_cmd[i+3] == ']')) {
+                for (int s = 0; ota_server_str[s] != '\0' && e_idx < 255; s++) {
+                    expanded_cmd[e_idx++] = ota_server_str[s];
+                }
+                i += 4;
+            } else if (single_cmd[i] == '[' && (
+                (single_cmd[i+1] == 's' || single_cmd[i+1] == 'S') &&
+                (single_cmd[i+2] == 'e' || single_cmd[i+2] == 'E') &&
+                (single_cmd[i+3] == 'r' || single_cmd[i+3] == 'R') &&
+                (single_cmd[i+4] == 'v' || single_cmd[i+4] == 'V') &&
+                (single_cmd[i+5] == 'e' || single_cmd[i+5] == 'E') &&
+                (single_cmd[i+6] == 'r' || single_cmd[i+6] == 'R') &&
+                single_cmd[i+7] == ']')) {
+                for (int s = 0; ota_server_str[s] != '\0' && e_idx < 255; s++) {
+                    expanded_cmd[e_idx++] = ota_server_str[s];
+                }
+                i += 8;
+            } else {
+                expanded_cmd[e_idx++] = single_cmd[i++];
+            }
+        }
+        expanded_cmd[e_idx] = '\0';
+
+        kprintf("\n[OTA %d] %s\n", cmd_count + 1, expanded_cmd);
+
+        execute_command_with_redirection(expanded_cmd, 0);
+
+        if (ota_error_occurred) {
+            error = 1;
+            break;
+        }
+        cmd_count++;
+    }
+
+    kfree(inst_str);
+    ota_in_progress = 0;
+
+    if (error) {
+        kprintf("\n\033[31mCRITICAL ERROR: OTA Update aborted due to errors!\033[0m\n");
+        return;
+    }
+
+    if (cmd_count == 0) {
+        kprintf("\n[WARNING] No executable commands found in update instructions.\n");
+        return;
+    }
+
+    kprintf("\n========================================\n");
+    kprintf("\033[32m  %d UPDATE INSTRUCTION(S) APPLIED!\033[0m\n", cmd_count);
+    kprintf("========================================\n");
+    kprintf("\nRebooting system in 5 seconds...\n");
+
+    extern void fs_touch(const char*);
+    fs_touch("/updt.flg");
+
+    uint32_t start_wait = timer_ticks;
+    while(timer_ticks < start_wait + 500) { __asm__ volatile("hlt"); }
+
+    outb(0x64, 0xFE);
+    while(1) { __asm__ volatile("cli; hlt"); }
+}
+
 static void launch_user_binary(const char* target_binary, int is_bg) {
     if (current_task != 0) {
         sys_execve(target_binary, NULL, NULL);
@@ -3814,42 +4642,7 @@ static void execute_single_command(const char* cmd_str, int is_bg) {
         } else kprintf("Usage: chmod <hex_perms> <file> (ex: chmod 70 secret.txt)\n");
     }
     else if (strcmp(cmd, "su") == 0) {
-        if (arg1 == NULL) arg1 = "root";
-        char real_pass[32]; uint8_t uid;
-        if (get_user_info(arg1, real_pass, &uid)) {
-            kprintf("Password: ");
-            char pass[32];
-            if (!kernel_gets(pass, 32, 1, 1)) {
-                goto end_prompt;
-            }
-            if (check_password(pass, real_pass)) {
-                current_uid = uid; custom_strcpy(current_user, arg1);
-                kprintf("Switched to user %s.\n", current_user);
-                
-                /* [FIX] Return to the root first to target the correct directory */
-                fs_cd("/");
-                
-                uint8_t prev_uid = current_uid;
-                current_uid = 0; /* Switch to Root for chown/chmod */
-                fs_chown("/home", 8);
-                fs_chmod("/home", 0x40);
-                current_uid = prev_uid;
-
-                if (current_uid != 0) {
-                    char home_dir[64] = "/home/";
-                    int hi = 6;
-                    for (int i = 0; arg1[i] && hi < 60; i++) home_dir[hi++] = arg1[i];
-                    home_dir[hi] = '\0';
-
-                    current_uid = 0; /* Switch to Root for chown/chmod */
-                    fs_chown(home_dir, uid);
-                    fs_chmod(home_dir, 0x30);
-                    current_uid = uid; /* Restores user original identity */
-                    
-                    fs_cd(home_dir); /* Move into his personal folder */
-                }
-            } else kprintf("su: Authentication failure\n");
-        } else kprintf("su: user %s does not exist\n", arg1);
+        cmd_su(arg1);
     }
     else if (strcmp(cmd, "sudo") == 0) {
         if (arg1 == NULL) { kprintf("Usage: sudo <command>\n"); goto end_prompt; }
@@ -3884,789 +4677,23 @@ static void execute_single_command(const char* cmd_str, int is_bg) {
         }
     }
     else if (strcmp(cmd, "userlist") == 0) {
-        if (arg1 == NULL) {
-            kprintf("Usage: userlist <list|add|remove> [args]\n");
-            goto end_prompt;
-        }
-        
-        /* 1. ACTION: LIST */
-        if (strcmp(arg1, "list") == 0) {
-            uint8_t* buf; uint32_t size;
-            uint8_t old_uid = current_uid; current_uid = 0; /* Temporarly Root */
-            if (!fs_load_file("/passwd", &buf, &size)) {
-                kprintf("Error: Could not read /passwd\n"); current_uid = old_uid; goto end_prompt;
-            }
-            current_uid = old_uid;
-            
-            kprintf("UID | Username    | Password Details\n");
-            kprintf("------------------------------------\n");
-            uint32_t i = 0;
-            while (i < size) {
-                char u[32], p[32], id_str[8]; int ui=0, pi=0, idi=0;
-                while(i < size && buf[i] != ':' && buf[i] != '\n') { if(ui<31) u[ui++] = buf[i]; i++; } u[ui] = '\0';
-                if (i < size && buf[i] == ':') i++;
-                while(i < size && buf[i] != ':' && buf[i] != '\n') { if(pi<31) p[pi++] = buf[i]; i++; } p[pi] = '\0';
-                if (i < size && buf[i] == ':') i++;
-                while(i < size && buf[i] != '\n') { if(idi<7) id_str[idi++] = buf[i]; i++; } id_str[idi] = '\0';
-                if (i < size && buf[i] == '\n') i++;
-
-                if (ui == 0) continue;
-                
-                kprintf(" %s  | %s", id_str, u);
-                int len = 0; while(u[len]) len++;
-                for(int s = len; s < 11; s++) kprintf(" ");
-                
-                /* [SECURITY] Only Root can see the true hashes */
-                if (current_uid == 0) {
-                    int dollar_idx = -1;
-                    for (int k = 0; p[k]; k++) {
-                        if (p[k] == '$') { dollar_idx = k; break; }
-                    }
-                    
-                    /* If a '$' separator is found, split and print Salt + Hash */
-                    if (dollar_idx != -1) {
-                        p[dollar_idx] = '\0'; /* Split string in-place */
-                        char* salt = p;
-                        char* hash = &p[dollar_idx + 1];
-                        kprintf(" | Salt: %s | Hash: %s\n", salt, hash);
-                    } else {
-                        /* For backwards compatibility with old unsalted passwords */
-                        kprintf(" | Salt: None     | Hash: %s [UNSALTED/INSECURE]\n", p);
-                    }
-                }
-                else {
-                    kprintf(" | [HIDDEN]\n");
-                }
-            }
-            kfree(buf);
-        }
-        
-        /* 2. ACTION: ADD */
-        else if (strcmp(arg1, "add") == 0) {
-            if (current_uid != 0) { kprintf("Error: Operation not permitted.\n"); goto end_prompt; }
-            
-            /* Internal splitting of the argument (username / password) */
-            char* username = arg2; char* password = NULL;
-            if (username) {
-                char* p_pass = username;
-                while (*p_pass && *p_pass != ' ') p_pass++;
-                if (*p_pass == ' ') {
-                    *p_pass = '\0'; p_pass++;
-                    while (*p_pass && *p_pass == ' ') p_pass++;
-                    if (*p_pass) password = p_pass;
-                }
-            }
-
-            if (!username || !password) { kprintf("Usage: userlist add <username> <password>\n"); goto end_prompt; }
-
-            /* Strict character validation to prevent injection */
-            char* check_u = username;
-            while (*check_u) {
-                if (*check_u == ':' || *check_u == '\n' || *check_u == '\r') {
-                    kprintf("Error: Username contains invalid characters (':', '\\n', '\\r').\n");
-                    goto end_prompt;
-                }
-                check_u++;
-            }
-
-            char* check_p = password;
-            while (*check_p) {
-                if (*check_p == ':' || *check_p == '\n' || *check_p == '\r') {
-                    kprintf("Error: Password contains invalid characters (':', '\\n', '\\r').\n");
-                    goto end_prompt;
-                }
-                check_p++;
-            }
-
-            /* Validation of the username length for FAT16 */
-            int u_len = 0;
-            while (username[u_len] != '\0') u_len++;
-            if (u_len > 8) {
-                kprintf("Error: Username is too long (max 8 characters allowed for FAT32 8.3 home folder).\n");
-                goto end_prompt;
-            }
-
-            /* Checks if user already exists */
-            char dummy_pass[32]; uint8_t dummy_id;
-            if (get_user_info(username, dummy_pass, &dummy_id)) {
-                kprintf("Error: User '%s' already exists.\n", username); goto end_prompt;
-            }
-
-            /* Searches for the next available UID */
-            uint8_t* buf; uint32_t size;
-            if (!fs_load_file("/passwd", &buf, &size)) { kprintf("Error: Could not read /passwd\n"); goto end_prompt; }
-            uint8_t max_uid = 0; uint32_t offset = 0;
-            while (offset < size) {
-                char u[32], p[32], id_str[8]; int ui=0, pi=0, idi=0;
-                while(offset < size && buf[offset] != ':' && buf[offset] != '\n') { if(ui<31) u[ui++] = buf[offset]; offset++; } u[ui] = '\0';
-                if (offset < size && buf[offset] == ':') offset++;
-                while(offset < size && buf[offset] != ':' && buf[offset] != '\n') { if(pi<31) p[pi++] = buf[offset]; offset++; } p[pi] = '\0';
-                if (offset < size && buf[offset] == ':') offset++;
-                while(offset < size && buf[offset] != '\n') { if(idi<7) id_str[idi++] = buf[offset]; offset++; } id_str[idi] = '\0';
-                if (offset < size && buf[offset] == '\n') offset++;
-                if (ui == 0) continue;
-                (void)u;
-                (void)p;
-                int uid = 0; for(int k=0; k<idi; k++) uid = uid*10 + (id_str[k]-'0');
-                if (uid > max_uid) max_uid = uid;
-            }
-            uint8_t new_uid = max_uid + 1;
-            if (new_uid >= 16) { kprintf("Error: Max 15 users supported (UID 1-15).\n"); kfree(buf); goto end_prompt; }
-
-            /* [UPDATED] Salt generation and salted, stretched password hashing */
-            char salt[9]; generate_salt(salt);
-            char hash_str[9]; hash_password_salted(password, salt, hash_str);
-            
-            /* Build the final format "salt$hash" (e.g. "a1b2c3d4$e5f6a7b8") */
-            char final_store[32];
-            int fs_idx = 0;
-            for(int k=0; salt[k]; k++) final_store[fs_idx++] = salt[k];
-            final_store[fs_idx++] = '$';
-            for(int k=0; hash_str[k]; k++) final_store[fs_idx++] = hash_str[k];
-            final_store[fs_idx] = '\0';
-
-            /* Creating new line in passwd */
-            char new_line[128]; int nl_len = 0;
-            char* u_ptr = username; while(*u_ptr) new_line[nl_len++] = *u_ptr++;
-            new_line[nl_len++] = ':';
-            /* [UPDATED] h_ptr now points to final_store ("salt$hash") instead of the raw hash */
-            char* h_ptr = final_store; while(*h_ptr) new_line[nl_len++] = *h_ptr++;
-            new_line[nl_len++] = ':';
-            if (new_uid >= 10) {
-                new_line[nl_len++] = (new_uid / 10) + '0';
-                new_line[nl_len++] = (new_uid % 10) + '0';
-            } else { new_line[nl_len++] = new_uid + '0'; }
-            new_line[nl_len++] = '\n'; new_line[nl_len] = '\0';
-
-            /* Secure allocation of size + 1 for the null terminator */
-            uint32_t new_size = size + nl_len;
-            uint8_t* new_buf = (uint8_t*)kmalloc(new_size + 1);
-            if (new_buf == NULL) {
-                kprintf("Error: Out of memory.\n");
-                kfree(buf);
-                goto end_prompt;
-            }
-            
-            for(uint32_t k=0; k<size; k++) new_buf[k] = buf[k];
-            for(int k=0; k<nl_len; k++) new_buf[size + k] = new_line[k];
-            new_buf[new_size] = '\0';
-
-            fs_write("/passwd", (const char*)new_buf);
-            kfree(buf); kfree(new_buf);
-
-            /* Automatic creation of Home folder */
-            char home_dir[64] = "/home/";
-            int hi = 6;
-            for (int i = 0; username[i] && hi < 60; i++) home_dir[hi++] = username[i];
-            home_dir[hi] = '\0';
-
-            fs_chown("/home", 8);
-            fs_chmod("/home", 0x40);
-            fs_mkdir(home_dir);
-            fs_chown(home_dir, new_uid);
-            fs_chmod(home_dir, 0x30); /* Standard 0x30 permissions */
-
-            kprintf("User '%s' (UID %d) added. Home directory %s created.\n", username, new_uid, home_dir);
-        }
-        
-        /* 3. ACTION: REMOVE */
-        else if (strcmp(arg1, "remove") == 0) {
-            if (current_uid != 0) { kprintf("Error: Operation not permitted.\n"); goto end_prompt; }
-            char* target = arg2;
-            if (!target) { kprintf("Usage: userlist remove <username>\n"); goto end_prompt; }
-            if (strcmp(target, "root") == 0) { kprintf("Error: Cannot remove root user.\n"); goto end_prompt; }
-
-            uint8_t* buf; uint32_t size;
-            if (!fs_load_file("/passwd", &buf, &size)) { kprintf("Error: Could not read /passwd\n"); goto end_prompt; }
-
-            uint8_t* new_buf = (uint8_t*)kmalloc(size);
-            uint32_t new_size = 0; uint32_t offset = 0; int found = 0;
-
-            while (offset < size) {
-                uint32_t line_start = offset;
-                char u[32]; int ui=0;
-                while(offset < size && buf[offset] != ':' && buf[offset] != '\n') { if(ui<31) u[ui++] = buf[offset]; offset++; } u[ui] = '\0';
-                while(offset < size && buf[offset] != '\n') offset++;
-                if (offset < size && buf[offset] == '\n') offset++;
-                uint32_t line_end = offset;
-
-                if (ui == 0) continue;
-                if (strcmp(u, target) == 0) { found = 1; continue; } /* We skip this line */
-
-                for(uint32_t k=line_start; k<line_end; k++) new_buf[new_size++] = buf[k];
-            }
-
-            if (!found) {
-                kprintf("Error: User '%s' not found.\n", target);
-                kfree(buf); kfree(new_buf); goto end_prompt;
-            }
-
-            new_buf[new_size] = '\0';
-            fs_write("/passwd", (const char*)new_buf);
-            kfree(buf); kfree(new_buf);
-
-            kprintf("User '%s' removed from /passwd.\n", target);
-
-            if (strcmp(target, current_user) == 0) {
-                logout_and_login("\nYour account has been deleted, please log into an existing one.");
-                return;
-            }
-        }
+        cmd_userlist(arg1, arg2);
     }
     else if (strcmp(cmd, "nano") == 0) {
-        if (arg1 != NULL) {
-            char nano_file[256];
-            int k = 0;
-            while (arg1[k] && k < (int)sizeof(nano_file) - 1) { nano_file[k] = arg1[k]; k++; }
-            nano_file[k] = '\0';
-            run_nano(nano_file);
-        } else if (current_task >= 0 && tasks[current_task].open_files[0].is_used &&
-                   tasks[current_task].open_files[0].node != NULL &&
-                   tasks[current_task].open_files[0].node != vfs_get_tty_node()) {
-            run_nano("piped.txt");
-        } else {
-            kprintf("Usage: nano <file>\n");
-        }
+        cmd_nano(arg1);
     }
     else if (strcmp(cmd, "hex") == 0) {
-        if (arg1 != NULL) {
-            char hex_file[256];
-            int k = 0;
-            while (arg1[k] && k < (int)sizeof(hex_file) - 1) { hex_file[k] = arg1[k]; k++; }
-            hex_file[k] = '\0';
-            run_hexdump(hex_file);
-        } else {
-            kprintf("Usage: hex <filename>\n");
-        }
+        cmd_hex(arg1);
     }
     else if (strcmp(cmd, "passwd") == 0) {
-        char* target = arg1;
-        if (target == NULL) {
-            target = current_user; /* Default: current user */
-        }
-        
-        /* [SECURITY] A non-root user cannot target an other account */
-        if (current_uid != 0 && strcmp(target, current_user) != 0) {
-            kprintf("Error: Operation not permitted.\n");
-            goto end_prompt;
-        }
-        
-        /* 1. If we are not root, we first need the CURRENT password */
-        if (current_uid != 0) {
-            char real_pass[32]; uint8_t dummy_uid;
-            if (get_user_info(current_user, real_pass, &dummy_uid)) {
-                kprintf("Current password: ");
-                char pass[32];
-                if (!kernel_gets(pass, 32, 1, 1)) {
-                    goto end_prompt;
-                }
-                if (!check_password(pass, real_pass)) {
-                    kprintf("passwd: Authentication failure\n");
-                    goto end_prompt;
-                }
-            } else {
-                kprintf("Error: Could not retrieve current user info.\n");
-                goto end_prompt;
-            }
-        }
-        
-        /* 2. NEW password input */
-        kprintf("New password: ");
-        char new_pass[32];
-        if (!kernel_gets(new_pass, 32, 1, 1)) {
-            goto end_prompt;
-        }
-        
-        /* 3. Security Check */
-        kprintf("Retype new password: ");
-        char re_pass[32];
-        if (!kernel_gets(re_pass, 32, 1, 1)) {
-            goto end_prompt;
-        }
-        
-        if (strcmp(new_pass, re_pass) != 0) {
-            kprintf("Error: Passwords do not match.\n");
-            goto end_prompt;
-        }
-        
-        /* 4. [UPDATED] Salted and stretched hash calculation and write */
-        char salt[9]; generate_salt(salt);
-        char hash_str[9]; hash_password_salted(new_pass, salt, hash_str);
-        
-        /* Build the final format "salt$hash" (e.g. "a1b2c3d4$e5f6a7b8") */
-        char final_store[32];
-        int fs_idx = 0;
-        for(int k=0; salt[k]; k++) final_store[fs_idx++] = salt[k];
-        final_store[fs_idx++] = '$';
-        for(int k=0; hash_str[k]; k++) final_store[fs_idx++] = hash_str[k];
-        final_store[fs_idx] = '\0';
-        
-        /* Save the updated "salt$hash" string to /passwd */
-        if (update_user_password(target, final_store)) {
-            kprintf("passwd: password updated successfully.\n");
-        } else {
-            kprintf("Error: User '%s' not found.\n", target);
-        }
+        cmd_passwd(arg1);
     }
     /* --- WGET COMMAND WITH AUTOMATIC UPDATE VERIFICATION --- */
     else if (strcmp(cmd, "wget") == 0) {
-        if (!arg1 || !arg2) {
-            kprintf("Usage: wget <http://domain.com:port/path> <out.txt>\n");
-            goto end_prompt;
-        }
-
-        char* url = arg1;
-        if (url[0] == 'h' && url[1] == 't' && url[2] == 't' && url[3] == 'p' && 
-            url[4] == 's' && url[5] == ':' && url[6] == '/' && url[7] == '/') {
-            kprintf("Error: HTTPS is not supported. Please use HTTP URLs.\n");
-            if (ota_in_progress) ota_error_occurred = 1;
-            goto end_prompt;
-        }
-        
-        if (url[0] == 'h' && url[1] == 't' && url[2] == 't' && url[3] == 'p' && 
-            url[4] == ':' && url[5] == '/' && url[6] == '/') {
-            url += 7;
-        }
-
-        char host[64] = {0}; char path[128] = {0};
-        int i = 0;
-        while (url[i] && url[i] != '/' && i < 63) { host[i] = url[i]; i++; }
-        host[i] = '\0';
-        
-        if (url[i] == '/') {
-            int j = 0;
-            while (url[i] && j < 127) path[j++] = url[i++];
-            path[j] = '\0';
-        } else { 
-            path[0] = '/'; path[1] = '\0'; 
-        }
-
-        /* Extract optional port (e.g. host:8080) */
-        uint16_t port = 80;
-        for (int k = 0; host[k] != '\0'; k++) {
-            if (host[k] == ':') {
-                host[k] = '\0'; /* Split string at colon */
-                port = 0;
-                int p_idx = k + 1;
-                while (host[p_idx] >= '0' && host[p_idx] <= '9') {
-                    port = port * 10 + (host[p_idx] - '0');
-                    p_idx++;
-                }
-                break;
-            }
-        }
-
-        kprintf("Downloading from %s:%d%s...\n", host, port, path);
-        
-        uint8_t* dl_data = NULL;
-        uint32_t dl_size = 0;
-        
-        if (http_get(host, port, path, &dl_data, &dl_size)) {
-            if (ota_in_progress) {
-                /* AUTOMATIC SIGNATURE VERIFICATION FOR DOWNLOADED UPDATE FILES */
-                char sig_path[160];
-                custom_strcpy(sig_path, path);
-                int sp_len = 0;
-                while (sig_path[sp_len]) sp_len++;
-                if (sp_len + 4 < (int)sizeof(sig_path)) {
-                    sig_path[sp_len++] = '.';
-                    sig_path[sp_len++] = 's';
-                    sig_path[sp_len++] = 'i';
-                    sig_path[sp_len++] = 'g';
-                    sig_path[sp_len] = '\0';
-                }
-                
-                uint8_t* sig_data = NULL;
-                uint32_t sig_len = 0;
-                kprintf("[+] Fetching signature from %s:%d%s...\n", host, port, sig_path);
-                int got_sig = http_get(host, port, sig_path, &sig_data, &sig_len);
-                if (!got_sig) {
-                    /* Try alternate signature replacing extension (e.g. /kernel.bin -> /kernel.sig) */
-                    char alt_sig[160];
-                    custom_strcpy(alt_sig, path);
-                    int dot_pos = -1;
-                    for (int d = 0; alt_sig[d] != '\0'; d++) {
-                        if (alt_sig[d] == '.') dot_pos = d;
-                        else if (alt_sig[d] == '/') dot_pos = -1;
-                    }
-                    if (dot_pos > 0) {
-                        alt_sig[dot_pos] = '\0';
-                        int ap_len = dot_pos;
-                        alt_sig[ap_len++] = '.';
-                        alt_sig[ap_len++] = 's';
-                        alt_sig[ap_len++] = 'i';
-                        alt_sig[ap_len++] = 'g';
-                        alt_sig[ap_len] = '\0';
-                        kprintf("[+] Trying alternate signature %s:%d%s...\n", host, port, alt_sig);
-                        got_sig = http_get(host, port, alt_sig, &sig_data, &sig_len);
-                    }
-                }
-                
-                if (!got_sig) {
-                    if (!ota_force_mode) {
-                        kprintf("\n\033[31mCRITICAL ERROR: Signature missing for %s! Aborting to prevent corruption.\033[0m\n", path);
-                        kfree(dl_data);
-                        ota_error_occurred = 1;
-                        goto end_prompt;
-                    }
-                    kprintf("\n\033[33m[WARNING] Signature missing for %s! Proceeding anyway (--force).\033[0m\n", path);
-                } else {
-                    /* Strip trailing newline or carriage return */
-                    while (sig_len > 0 && (sig_data[sig_len - 1] == '\r' || sig_data[sig_len - 1] == '\n' || sig_data[sig_len - 1] == ' ')) {
-                        sig_len--;
-                    }
-                    if (sig_len != 64) {
-                        if (!ota_force_mode) {
-                            kprintf("\n\033[31mCRITICAL ERROR: Invalid signature length (%d) for %s! Expected 64.\033[0m\n", sig_len, path);
-                            kfree(sig_data);
-                            kfree(dl_data);
-                            ota_error_occurred = 1;
-                            goto end_prompt;
-                        }
-                        kprintf("\n\033[33m[WARNING] Invalid signature length (%d) for %s! Proceeding anyway (--force).\033[0m\n", sig_len, path);
-                    } else {
-                        uint8_t mac[32];
-                        const uint8_t key[] = "sOS_super_secret_ota_key_2024";
-                        hmac_sha256(key, 29, dl_data, dl_size, mac);
-                        char mac_hex[65];
-                        bin_to_hex(mac, 32, mac_hex);
-                        
-                        int match = 1;
-                        for (int j = 0; j < 64; j++) {
-                            if (mac_hex[j] != sig_data[j]) { match = 0; break; }
-                        }
-                        
-                        if (!match) {
-                            if (!ota_force_mode) {
-                                kprintf("\n\033[31mCRITICAL ERROR: Signature mismatch for %s! File is corrupt or tampered with.\033[0m\n", path);
-                                kfree(sig_data);
-                                kfree(dl_data);
-                                ota_error_occurred = 1;
-                                goto end_prompt;
-                            }
-                            kprintf("\n\033[33m[WARNING] Signature mismatch for %s! Proceeding anyway (--force).\033[0m\n", path);
-                        } else {
-                            kprintf("[+] Signature verified successfully for %s!\n", path);
-                        }
-                    }
-                    kfree(sig_data);
-                }
-            }
-            
-            kprintf("Saving %d bytes to '%s'...\n", dl_size, arg2);
-            extern int fs_write_bin(const char*, uint8_t*, uint32_t);
-            if (fs_write_bin(arg2, dl_data, dl_size)) {
-                kprintf("Success! Saved '%s'.\n", arg2);
-            } else {
-                kprintf("Error: File system write failed for '%s'.\n", arg2);
-                if (ota_in_progress) ota_error_occurred = 1;
-            }
-            kfree(dl_data);
-        } else {
-            kprintf("Error: Download failed or timeout for %s.\n", path);
-            if (ota_in_progress) ota_error_occurred = 1;
-        }
+        cmd_wget(arg1, arg2);
     }
     else if (strcmp(cmd, "update") == 0) {
-        if (current_uid != 0) {
-            kprintf("Error: Operation not permitted.\n");
-            goto end_prompt;
-        }
-
-        int force_update = 0;
-        char* server_arg = NULL;
-        char* inst_arg = NULL;
-
-        if (arg1 && (strcmp(arg1, "-f") == 0 || strcmp(arg1, "--force") == 0)) {
-            force_update = 1;
-            server_arg = arg2;
-            inst_arg = arg_rest;
-        } else if (arg2 && (strcmp(arg2, "-f") == 0 || strcmp(arg2, "--force") == 0)) {
-            force_update = 1;
-            server_arg = arg1;
-        } else {
-            server_arg = arg1;
-            inst_arg = arg2;
-        }
-
-        if (!server_arg) {
-            kprintf("Usage: sudo update [-f|--force] <server_ip:port> [instruction_file]\n");
-            kprintf("Example: sudo update 10.0.2.2:8080\n");
-            goto end_prompt;
-        }
-
-        kprintf("========================================\n");
-        kprintf("       sOS Over-The-Air Update          \n");
-        kprintf("========================================\n");
-
-        /* Parse host and optional port from server_arg (e.g. 10.0.2.2:8080) */
-        char host[64];
-        uint16_t port = 80;
-        int idx = 0;
-        while (server_arg[idx] && server_arg[idx] != ':' && server_arg[idx] != ' ' && idx < 63) {
-            host[idx] = server_arg[idx];
-            idx++;
-        }
-        host[idx] = '\0';
-        if (server_arg[idx] == ':') {
-            idx++;
-            port = 0;
-            while (server_arg[idx] >= '0' && server_arg[idx] <= '9') {
-                port = port * 10 + (server_arg[idx] - '0');
-                idx++;
-            }
-        }
-
-        /* Save to global OTA state for variable expansion during command execution */
-        custom_strcpy(ota_server_str, server_arg);
-        custom_strcpy(ota_server_host, host);
-        ota_server_port = port;
-
-        /* Target instructions file */
-        char inst_file[64];
-        char sig_file[64];
-        if (inst_arg) {
-            if (inst_arg[0] == '/') {
-                custom_strcpy(inst_file, inst_arg);
-            } else {
-                inst_file[0] = '/';
-                custom_strcpy(&inst_file[1], inst_arg);
-            }
-            custom_strcpy(sig_file, inst_file);
-            int sl = 0; while (sig_file[sl]) sl++;
-            sig_file[sl++] = '.'; sig_file[sl++] = 's'; sig_file[sl++] = 'i'; sig_file[sl++] = 'g'; sig_file[sl] = '\0';
-        } else {
-            custom_strcpy(inst_file, "/uinstruct");
-            custom_strcpy(sig_file, "/uinstruct.sig");
-        }
-
-        uint8_t* sig_data = NULL;
-        uint32_t sig_len = 0;
-        kprintf("[1/3] Fetching update instructions signature from %s:%d...\n", host, port);
-        int got_sig = http_get(host, port, sig_file, &sig_data, &sig_len);
-        if (!got_sig && !inst_arg) {
-            /* Fallback to /uintruct.sig */
-            custom_strcpy(inst_file, "/uintruct");
-            custom_strcpy(sig_file, "/uintruct.sig");
-            got_sig = http_get(host, port, sig_file, &sig_data, &sig_len);
-        }
-
-        /* If instructions file signature is not found, check for legacy kernel.sig update */
-        if (!got_sig) {
-            if (http_get(host, port, "/kernel.sig", &sig_data, &sig_len)) {
-                kprintf("[INFO] No uinstruct found. Falling back to legacy kernel update...\n");
-                while (sig_len > 0 && (sig_data[sig_len - 1] == '\r' || sig_data[sig_len - 1] == '\n' || sig_data[sig_len - 1] == ' ')) {
-                    sig_len--;
-                }
-                if (sig_len != 64) {
-                    kprintf("Error: Invalid signature length (%d bytes). Expected exactly 64.\n", sig_len);
-                    kfree(sig_data);
-                    goto end_prompt;
-                }
-                uint8_t* bin_data = NULL;
-                uint32_t bin_len = 0;
-                kprintf("[2/4] Downloading kernel.bin...\n");
-                if (!http_get(host, port, "/kernel.bin", &bin_data, &bin_len)) {
-                    kprintf("Error: Could not download /kernel.bin from %s:%d\n", host, port);
-                    kfree(sig_data);
-                    goto end_prompt;
-                }
-                kprintf("[3/4] Verifying cryptographic signature...\n");
-                uint8_t mac[32];
-                const uint8_t key[] = "sOS_super_secret_ota_key_2024";
-                hmac_sha256(key, 29, bin_data, bin_len, mac);
-                char mac_hex[65];
-                bin_to_hex(mac, 32, mac_hex);
-                int match = 1;
-                for (int j = 0; j < 64; j++) {
-                    if (mac_hex[j] != sig_data[j]) { match = 0; break; }
-                }
-                if (!match) {
-                    if (!force_update) {
-                        kprintf("\n\033[31mCRITICAL ERROR: Signature mismatch! Update rejected.\033[0m\n");
-                        kfree(sig_data); kfree(bin_data);
-                        goto end_prompt;
-                    }
-                    kprintf("\n\033[33m[WARNING] Signature mismatch! Proceeding anyway (--force).\033[0m\n");
-                }
-                kprintf("[4/4] Flashing new kernel to disk...\n");
-                extern int fs_write_bin(const char*, uint8_t*, uint32_t);
-                if (fs_write_bin("/kernel.bin", bin_data, bin_len)) {
-                    kprintf("\033[32mSuccess! Firmware verified and updated.\033[0m\n");
-                    kprintf("\nRebooting system in 5 seconds...\n");
-                    extern void fs_touch(const char*);
-                    fs_touch("/updt.flg");
-                    uint32_t start_wait = timer_ticks;
-                    while(timer_ticks < start_wait + 500) { __asm__ volatile("hlt"); }
-                    outb(0x64, 0xFE);
-                    while(1) { __asm__ volatile("cli; hlt"); }
-                } else {
-                    kprintf("Error: Failed to write kernel to disk.\n");
-                }
-                kfree(sig_data); kfree(bin_data);
-                goto end_prompt;
-            } else {
-                kprintf("Error: Could not download %s from %s:%d\n", sig_file, host, port);
-                goto end_prompt;
-            }
-        }
-
-        /* Modern OTA update flow via uinstruct */
-        while (sig_len > 0 && (sig_data[sig_len - 1] == '\r' || sig_data[sig_len - 1] == '\n' || sig_data[sig_len - 1] == ' ')) {
-            sig_len--;
-        }
-        if (sig_len != 64) {
-            kprintf("Error: Invalid signature length (%d bytes). Expected exactly 64.\n", sig_len);
-            kfree(sig_data);
-            goto end_prompt;
-        }
-
-        uint8_t* inst_data = NULL;
-        uint32_t inst_len = 0;
-        kprintf("[2/3] Downloading %s...\n", inst_file);
-        if (!http_get(host, port, inst_file, &inst_data, &inst_len)) {
-            kprintf("Error: Could not download %s from %s:%d\n", inst_file, host, port);
-            kfree(sig_data);
-            goto end_prompt;
-        }
-
-        kprintf("[3/3] Verifying instructions cryptographic signature...\n");
-        uint8_t mac[32];
-        const uint8_t key[] = "sOS_super_secret_ota_key_2024";
-        hmac_sha256(key, 29, inst_data, inst_len, mac);
-        char mac_hex[65];
-        bin_to_hex(mac, 32, mac_hex);
-
-        int match = 1;
-        for (int j = 0; j < 64; j++) {
-            if (mac_hex[j] != sig_data[j]) { match = 0; break; }
-        }
-
-        if (!match) {
-            if (!force_update) {
-                kprintf("\n\033[31mCRITICAL ERROR: Signature mismatch on %s! Update rejected.\033[0m\n", inst_file);
-                kprintf("The instructions file is corrupt, unsigned, or has been tampered with.\n");
-                kfree(sig_data);
-                kfree(inst_data);
-                goto end_prompt;
-            }
-            kprintf("\n\033[33m[WARNING] Signature mismatch! Proceeding anyway (--force).\033[0m\n");
-        } else {
-            kprintf("[+] Instructions signature verified successfully.\n");
-        }
-        kfree(sig_data);
-
-        char* inst_str = (char*)kmalloc(inst_len + 1);
-        if (!inst_str) {
-            kprintf("Error: Out of memory for instructions.\n");
-            kfree(inst_data);
-            goto end_prompt;
-        }
-        for (uint32_t i = 0; i < inst_len; i++) inst_str[i] = (char)inst_data[i];
-        inst_str[inst_len] = '\0';
-        kfree(inst_data);
-
-        kprintf("\n========================================\n");
-        kprintf("     Executing Update Instructions      \n");
-        kprintf("========================================\n");
-
-        ota_in_progress = 1;
-        ota_force_mode = force_update;
-        ota_error_occurred = 0;
-
-        int cmd_count = 0;
-        int error = 0;
-        char* p = inst_str;
-
-        while (*p != '\0') {
-            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ';') p++;
-            if (*p == '\0') break;
-
-            if (*p == '#' || (*p == '/' && *(p + 1) == '/')) {
-                while (*p && *p != '\n') p++;
-                continue;
-            }
-
-            char single_cmd[256];
-            int c_idx = 0;
-            while (*p != '\0' && *p != ';' && *p != '\n' && *p != '\r') {
-                if (c_idx < 255) single_cmd[c_idx++] = *p;
-                p++;
-            }
-            single_cmd[c_idx] = '\0';
-
-            while (c_idx > 0 && (single_cmd[c_idx - 1] == ' ' || single_cmd[c_idx - 1] == '\t')) {
-                single_cmd[--c_idx] = '\0';
-            }
-            if (c_idx == 0) continue;
-
-            /* Variable substitution: replace [ip], [server], $IP, $SERVER with ota_server_str */
-            char expanded_cmd[256];
-            int e_idx = 0;
-            for (int i = 0; single_cmd[i] != '\0' && e_idx < 255; ) {
-                if (single_cmd[i] == '[' && (
-                    (single_cmd[i+1] == 'i' || single_cmd[i+1] == 'I') &&
-                    (single_cmd[i+2] == 'p' || single_cmd[i+2] == 'P') &&
-                    single_cmd[i+3] == ']')) {
-                    for (int s = 0; ota_server_str[s] != '\0' && e_idx < 255; s++) {
-                        expanded_cmd[e_idx++] = ota_server_str[s];
-                    }
-                    i += 4;
-                } else if (single_cmd[i] == '[' && (
-                    (single_cmd[i+1] == 's' || single_cmd[i+1] == 'S') &&
-                    (single_cmd[i+2] == 'e' || single_cmd[i+2] == 'E') &&
-                    (single_cmd[i+3] == 'r' || single_cmd[i+3] == 'R') &&
-                    (single_cmd[i+4] == 'v' || single_cmd[i+4] == 'V') &&
-                    (single_cmd[i+5] == 'e' || single_cmd[i+5] == 'E') &&
-                    (single_cmd[i+6] == 'r' || single_cmd[i+6] == 'R') &&
-                    single_cmd[i+7] == ']')) {
-                    for (int s = 0; ota_server_str[s] != '\0' && e_idx < 255; s++) {
-                        expanded_cmd[e_idx++] = ota_server_str[s];
-                    }
-                    i += 8;
-                } else {
-                    expanded_cmd[e_idx++] = single_cmd[i++];
-                }
-            }
-            expanded_cmd[e_idx] = '\0';
-
-            kprintf("\n[OTA %d] %s\n", cmd_count + 1, expanded_cmd);
-
-            execute_command_with_redirection(expanded_cmd, 0);
-
-            if (ota_error_occurred) {
-                error = 1;
-                break;
-            }
-            cmd_count++;
-        }
-
-        kfree(inst_str);
-        ota_in_progress = 0;
-
-        if (error) {
-            kprintf("\n\033[31mCRITICAL ERROR: OTA Update aborted due to errors!\033[0m\n");
-            goto end_prompt;
-        }
-
-        if (cmd_count == 0) {
-            kprintf("\n[WARNING] No executable commands found in update instructions.\n");
-            goto end_prompt;
-        }
-
-        kprintf("\n========================================\n");
-        kprintf("\033[32m  %d UPDATE INSTRUCTION(S) APPLIED!\033[0m\n", cmd_count);
-        kprintf("========================================\n");
-        kprintf("\nRebooting system in 5 seconds...\n");
-
-        extern void fs_touch(const char*);
-        fs_touch("/updt.flg");
-
-        uint32_t start_wait = timer_ticks;
-        while(timer_ticks < start_wait + 500) { __asm__ volatile("hlt"); }
-
-        outb(0x64, 0xFE);
-        while(1) { __asm__ volatile("cli; hlt"); }
+        cmd_update(arg1, arg2, arg_rest);
     }
     else if (strcmp(cmd, "lock") == 0) {
         if (is_gui_mode) {
