@@ -497,11 +497,17 @@ uint32_t syscall_handler(uint32_t syscall_num, uint32_t arg1, uint32_t arg2, uin
         /* Re-enable hardware interrupts so the Timer and Network Card can wake up the CPU */
         __asm__ volatile ("sti");
         
-        /* Block until Established or Timeout (5 sec) */
+        /* Block until Established, Reset, or Timeout (5 sec) */
         uint32_t start = timer_ticks;
-        while(sockets[sock_idx].tcp_state != TCP_ESTABLISHED) {
-            if (timer_ticks > start + 500) return (uint32_t)-1; 
+        while(sockets[sock_idx].tcp_state == TCP_SYN_SENT) {
+            if (timer_ticks > start + 500) {
+                sockets[sock_idx].tcp_state = TCP_CLOSED;
+                return (uint32_t)-1;
+            }
             sleep_on(&sockets[sock_idx].wait_queue);
+        }
+        if (sockets[sock_idx].tcp_state != TCP_ESTABLISHED) {
+            return (uint32_t)-1;
         }
         return 0;
     }

@@ -103,7 +103,7 @@ typedef struct {
     uint16_t remote_port;
     uint32_t seq_num;
     uint32_t ack_num;
-    int tcp_state;
+    volatile int tcp_state;
 
     /* Buffer for received data */
     uint8_t rx_buffer[SOCK_BUF_SIZE];

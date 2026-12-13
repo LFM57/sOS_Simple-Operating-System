@@ -3018,9 +3018,13 @@ int http_get(const char* host, uint16_t port, const char* path, uint8_t** out_da
     
     __asm__ volatile("sti");
     uint32_t start = timer_ticks;
-    while(sockets[sock_idx].tcp_state != 2) { /* 2 = TCP_ESTABLISHED */
+    while(sockets[sock_idx].tcp_state == TCP_SYN_SENT) {
         if (timer_ticks > start + 500) { sockets[sock_idx].is_used = 0; return 0; }
         __asm__ volatile("hlt");
+    }
+    if (sockets[sock_idx].tcp_state != TCP_ESTABLISHED) {
+        sockets[sock_idx].is_used = 0;
+        return 0;
     }
     
     char request[512];

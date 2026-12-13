@@ -527,13 +527,14 @@ void net_handle_packet(uint8_t* packet, uint16_t length) {
                 } 
                 /* --- USER-SPACE SOCKET ROUTING --- */
                 else {
-                    /* Route packet to the matching bound socket */
+                    /* Route packet to the matching bound UDP socket */
                     for(int i=0; i<MAX_SOCKETS; i++) {
-                        if(sockets[i].is_used && sockets[i].local_port == dst_port) {
+                        if(sockets[i].is_used && sockets[i].type == 1 && sockets[i].local_port == dst_port) {
                             int copy_len = payload_len < SOCK_BUF_SIZE ? payload_len : SOCK_BUF_SIZE;
                             for(int j=0; j<copy_len; j++) sockets[i].rx_buffer[j] = payload[j];
                             sockets[i].rx_len = copy_len;
                             sockets[i].rx_ready = 1; 
+                            wake_up(&sockets[i].wait_queue);
                             break;
                         }
                     }
@@ -544,6 +545,7 @@ void net_handle_packet(uint8_t* packet, uint16_t length) {
                 if (ip_payload_len < sizeof(tcp_hdr_t)) return;
                 tcp_hdr_t* tcp = (tcp_hdr_t*)((uint8_t*)ip + ip_header_len);
                 
+                uint16_t src_port = ntohs(tcp->src_port);
                 uint16_t dst_port = ntohs(tcp->dst_port);
                 uint16_t tcp_hdr_len = ((ntohs(tcp->flags_offset) >> 12) & 0x0F) * 4;
                 uint8_t flags = ntohs(tcp->flags_offset) & 0x3F;
@@ -554,10 +556,23 @@ void net_handle_packet(uint8_t* packet, uint16_t length) {
                 uint16_t payload_len = ip_payload_len - tcp_hdr_len;
                 uint8_t* payload = (uint8_t*)tcp + tcp_hdr_len;
 
-                /* Find matching socket */
+                /* Find matching socket (verify local port, remote port, and remote IP) */
                 for(int i=0; i<MAX_SOCKETS; i++) {
-                    if(sockets[i].is_used && sockets[i].type == 2 && sockets[i].local_port == dst_port) {
+                    if(sockets[i].is_used && sockets[i].type == 2 &&
+                       sockets[i].local_port == dst_port &&
+                       sockets[i].remote_port == src_port &&
+                       sockets[i].remote_ip[0] == ip->src_ip[0] &&
+                       sockets[i].remote_ip[1] == ip->src_ip[1] &&
+                       sockets[i].remote_ip[2] == ip->src_ip[2] &&
+                       sockets[i].remote_ip[3] == ip->src_ip[3]) {
                         
+                        /* Handle Connection Reset (RST) immediately */
+                        if (flags & 0x04) {
+                            sockets[i].tcp_state = TCP_CLOSED;
+                            wake_up(&sockets[i].wait_queue);
+                            break;
+                        }
+
                         /* State 1: Awaiting SYN-ACK */
                         if (sockets[i].tcp_state == TCP_SYN_SENT && (flags & 0x12) == 0x12) {
                             sockets[i].ack_num = ntohl(tcp->seq) + 1;
