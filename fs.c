@@ -609,6 +609,39 @@ int find_entry(const char* target_name, fat_dir_entry_t* out_entry, uint32_t* ou
     return find_entry_in(current_dir_cluster, target_name, out_entry, out_sec, out_idx);
 }
 
+/* Scan FAT sectors once per sector (128 entries each) to allocate a free cluster */
+static uint32_t find_and_alloc_free_cluster(void) {
+    uint8_t* sector = (uint8_t*)kmalloc(512);
+    if (!sector) return 0;
+
+    uint32_t max_cluster = total_clusters + 2;
+    uint32_t max_fat_sector = (max_cluster + 127) / 128;
+    if (max_fat_sector > sectors_per_fat) max_fat_sector = sectors_per_fat;
+
+    for (uint32_t s = 0; s < max_fat_sector; s++) {
+        uint32_t sector_lba = fat_start + s;
+        ata_read_sector(sector_lba, sector);
+        uint32_t* entries = (uint32_t*)sector;
+        uint32_t start_idx = (s == 0) ? 2 : 0;
+
+        for (uint32_t idx = start_idx; idx < 128; idx++) {
+            uint32_t cluster = (s * 128) + idx;
+            if (cluster >= max_cluster) break;
+            if ((entries[idx] & 0x0FFFFFFF) == 0x00000000) {
+                entries[idx] = (entries[idx] & 0xF0000000) | 0x0FFFFFFF;
+                for (uint8_t f = 0; f < fat_count; f++) {
+                    ata_write_sector(sector_lba + (f * sectors_per_fat), sector);
+                }
+                kfree(sector);
+                return cluster;
+            }
+        }
+    }
+
+    kfree(sector);
+    return 0;
+}
+
 /* Searches for a free entry in the specified directory, expanding the directory if needed */
 int find_free_entry_in(uint32_t dir_cluster, uint32_t* out_sec, int* out_idx) {
     uint32_t cluster = (dir_cluster == 0) ? root_cluster : dir_cluster;
@@ -633,14 +666,7 @@ int find_free_entry_in(uint32_t dir_cluster, uint32_t* out_sec, int* out_idx) {
             cluster = read_fat_entry(cluster);
             if (cluster < 2 || cluster >= 0x0FFFFFF8) {
                 /* Directory is full: dynamically allocate another cluster for it */
-                uint32_t new_cluster = 0;
-                for (uint32_t i = 2; i < total_clusters + 2; i++) {
-                    if (read_fat_entry(i) == 0x00000000) {
-                        new_cluster = i;
-                        write_fat_entry(i, 0x0FFFFFFF);
-                        break;
-                    }
-                }
+                uint32_t new_cluster = find_and_alloc_free_cluster();
                 if (new_cluster == 0) {
                     kfree(sector);
                     return 0; /* Disk full */
@@ -1009,14 +1035,7 @@ void fs_mkdir(const char* dirname) {
     }
 
     /* 1. Find free cluster in FAT32 */
-    uint32_t free_cluster = 0;
-    for (uint32_t i = 2; i < total_clusters + 2; i++) {
-        if (read_fat_entry(i) == 0x00000000) {
-            free_cluster = i;
-            write_fat_entry(i, 0x0FFFFFFF);
-            break;
-        }
-    }
+    uint32_t free_cluster = find_and_alloc_free_cluster();
     if (!free_cluster) {
         kprintf("Error: No space left on device.\n");
         return;
@@ -1932,22 +1951,19 @@ int fs_list_bin_executables(char matches[][32], int max_matches) {
 
 /* Allocate a free cluster and zero its sectors on disk */
 static uint32_t alloc_cluster(void) {
-    for (uint32_t i = 2; i < total_clusters + 2; i++) {
-        if (read_fat_entry(i) == 0x00000000) {
-            write_fat_entry(i, 0x0FFFFFFF);
-            uint8_t* zero_sec = (uint8_t*)kmalloc(512);
-            if (zero_sec) {
-                for (int b = 0; b < 512; b++) zero_sec[b] = 0;
-                uint32_t sec_lba = data_start + ((i - 2) * sectors_per_cluster);
-                for (int s = 0; s < sectors_per_cluster; s++) {
-                    ata_write_sector(sec_lba + s, zero_sec);
-                }
-                kfree(zero_sec);
-            }
-            return i;
+    uint32_t cluster = find_and_alloc_free_cluster();
+    if (!cluster) return 0;
+
+    uint8_t* zero_sec = (uint8_t*)kmalloc(512);
+    if (zero_sec) {
+        for (int b = 0; b < 512; b++) zero_sec[b] = 0;
+        uint32_t sec_lba = data_start + ((cluster - 2) * sectors_per_cluster);
+        for (int s = 0; s < sectors_per_cluster; s++) {
+            ata_write_sector(sec_lba + s, zero_sec);
         }
+        kfree(zero_sec);
     }
-    return 0;
+    return cluster;
 }
 
 /* Offset-based FAT32 read */
