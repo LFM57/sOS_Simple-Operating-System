@@ -1163,6 +1163,71 @@ static int confirm_kernel_bin_deletion(uint32_t dir_cluster, const fat_dir_entry
     return 1;
 }
 
+static int is_dir_empty(uint32_t dir_cluster) {
+    if (dir_cluster < 2 || dir_cluster >= 0x0FFFFFF8) return 1;
+    uint8_t* sector = (uint8_t*)kmalloc(512);
+    if (!sector) return 0;
+
+    uint32_t cluster = dir_cluster;
+    while (cluster >= 2 && cluster < 0x0FFFFFF8) {
+        uint32_t base_lba = data_start + ((cluster - 2) * sectors_per_cluster);
+        for (uint8_t s = 0; s < sectors_per_cluster; s++) {
+            ata_read_sector(base_lba + s, sector);
+            fat_dir_entry_t* dir = (fat_dir_entry_t*)sector;
+            for (int j = 0; j < 16; j++) {
+                if (dir[j].name[0] == 0x00) {
+                    kfree(sector);
+                    return 1;
+                }
+                if (dir[j].name[0] == (char)0xE5 || dir[j].attributes == 0x0F || dir[j].name[0] == '.') {
+                    continue;
+                }
+                kfree(sector);
+                return 0;
+            }
+        }
+        cluster = read_fat_entry(cluster);
+    }
+
+    kfree(sector);
+    return 1;
+}
+
+static void free_dir_contents_recursive(uint32_t dir_cluster, int depth) {
+    if (dir_cluster < 2 || dir_cluster >= 0x0FFFFFF8 || depth > 32) return;
+    uint8_t* sector = (uint8_t*)kmalloc(512);
+    if (!sector) return;
+
+    uint32_t cluster = dir_cluster;
+    int end_of_dir = 0;
+    while (cluster >= 2 && cluster < 0x0FFFFFF8 && !end_of_dir) {
+        uint32_t base_lba = data_start + ((cluster - 2) * sectors_per_cluster);
+        for (uint8_t s = 0; s < sectors_per_cluster && !end_of_dir; s++) {
+            ata_read_sector(base_lba + s, sector);
+            fat_dir_entry_t* dir = (fat_dir_entry_t*)sector;
+            for (int j = 0; j < 16; j++) {
+                if (dir[j].name[0] == 0x00) {
+                    end_of_dir = 1;
+                    break;
+                }
+                if (dir[j].name[0] == (char)0xE5 || dir[j].attributes == 0x0F || dir[j].name[0] == '.') {
+                    continue;
+                }
+                uint32_t child_cluster = get_cluster(dir[j]);
+                if (dir[j].attributes & 0x10) {
+                    free_dir_contents_recursive(child_cluster, depth + 1);
+                }
+                free_fat_chain(child_cluster);
+            }
+        }
+        if (!end_of_dir) {
+            cluster = read_fat_entry(cluster);
+        }
+    }
+
+    kfree(sector);
+}
+
 void fs_rm(const char* arg1, const char* arg2) {
     int recursive = 0;
     const char* filename = arg1;
@@ -1221,32 +1286,13 @@ void fs_rm(const char* arg1, const char* arg2) {
 
                 if (dir[i].attributes & 0x10) {
                     uint32_t sub_cluster = get_cluster(dir[i]);
-                    uint32_t target_sector = data_start + ((sub_cluster - 2) * sectors_per_cluster);
-                    uint8_t* sub_sector = (uint8_t*)kmalloc(512);
-                    ata_read_sector(target_sector, sub_sector);
-                    fat_dir_entry_t* sub_dir = (fat_dir_entry_t*)sub_sector;
-                    
-                    int is_empty = 1;
-                    for(int j = 0; j < 16; j++) {
-                        if (sub_dir[j].name[0] == 0x00) break;
-                        if (sub_dir[j].name[0] == (char)0xE5 || sub_dir[j].name[0] == '.') continue;
-                        is_empty = 0; break;
-                    }
-
-                    if (!is_empty) {
+                    if (!is_dir_empty(sub_cluster)) {
                         if (!recursive) {
                             kprintf("Skipping directory '%s' (not empty). Use 'rm -r *' to force.\n", entry_name);
-                            kfree(sub_sector);
                             continue;
                         }
-                        /* Empty the directory recursively */
-                        for(int j = 0; j < 16; j++) {
-                            if (sub_dir[j].name[0] == 0x00) break;
-                            if (sub_dir[j].name[0] == (char)0xE5 || sub_dir[j].name[0] == '.') continue;
-                            free_fat_chain(get_cluster(sub_dir[j]));
-                        }
+                        free_dir_contents_recursive(sub_cluster, 0);
                     }
-                    kfree(sub_sector);
                 }
 
                 free_fat_chain(get_cluster(dir[i]));
@@ -1318,31 +1364,14 @@ void fs_rm(const char* arg1, const char* arg2) {
     uint32_t cluster = get_cluster(dir[dir_idx]);
 
     if (dir[dir_idx].attributes & 0x10) {
-        uint32_t target_sector = data_start + ((cluster - 2) * sectors_per_cluster);
-        uint8_t* sub_sector = (uint8_t*)kmalloc(512);
-        ata_read_sector(target_sector, sub_sector);
-        fat_dir_entry_t* sub_dir = (fat_dir_entry_t*)sub_sector;
-        
-        int is_empty = 1;
-        for(int j = 0; j < 16; j++) {
-            if (sub_dir[j].name[0] == 0x00) break;
-            if (sub_dir[j].name[0] == (char)0xE5 || sub_dir[j].name[0] == '.') continue;
-            is_empty = 0; break;
-        }
-
-        if (!is_empty) {
+        if (!is_dir_empty(cluster)) {
             if (!recursive) {
                 kprintf("Error: Directory is not empty. Use 'rm -r' to force deletion.\n");
-                kfree(sub_sector); kfree(dir_sector);
+                kfree(dir_sector);
                 return;
             }
-            for(int j = 0; j < 16; j++) {
-                if (sub_dir[j].name[0] == 0x00) break;
-                if (sub_dir[j].name[0] == (char)0xE5 || sub_dir[j].name[0] == '.') continue;
-                free_fat_chain(get_cluster(sub_dir[j]));
-            }
+            free_dir_contents_recursive(cluster, 0);
         }
-        kfree(sub_sector);
     }
 
     free_fat_chain(cluster);
