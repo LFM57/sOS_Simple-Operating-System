@@ -491,14 +491,24 @@ void kill_current_task() {
 }
 
 void create_task(void (*entry_point)()) {
+    uint32_t eflags = irq_save_disable();
     int id = -1;
     for(int i = 1; i < IDLE_TASK_ID; i++) {
-        if (tasks[i].state == 0) { id = i; break; }
+        if (tasks[i].state == 0) {
+            id = i;
+            tasks[i].state = 5; /* TASK_INITIALIZING */
+            break;
+        }
     }
+    irq_restore(eflags);
     if (id == -1) { kprintf("Error: Max threads reached.\n"); return; }
 
     uint32_t* stack = (uint32_t*)pmm_alloc_page();
-    if (!stack) { kprintf("Error: Out of memory.\n"); return; }
+    if (!stack) {
+        tasks[id].state = 0;
+        kprintf("Error: Out of memory.\n");
+        return;
+    }
     uint32_t* top = (uint32_t*)((uint32_t)stack + 4096);
 
     *(--top) = 0x202;                
@@ -521,9 +531,9 @@ void create_task(void (*entry_point)()) {
     tasks[id].waiting_on = NULL;
     tasks[id].wait_node.task = &tasks[id];
     tasks[id].wait_node.next = NULL;
+    tasks[id].is_background = 0;
     init_task_fds(&tasks[id]);
     tasks[id].state = 2; 
-    tasks[id].is_background = 0;
 }
 
 void init_pic() {
@@ -1354,10 +1364,16 @@ static int create_user_task_with_args(uint8_t* elf_buffer, uint32_t elf_size,
     }
 
     /* 2. Search for a free task slot */
+    uint32_t slot_eflags = irq_save_disable();
     int id = -1;
     for(int i = 1; i < IDLE_TASK_ID; i++) {
-        if (tasks[i].state == 0) { id = i; break; }
+        if (tasks[i].state == 0) {
+            id = i;
+            tasks[i].state = 5; /* TASK_INITIALIZING */
+            break;
+        }
     }
+    irq_restore(slot_eflags);
     if (id == -1) { kprintf("Error: Max threads reached.\n"); return -1; }
 
     /* 3. Allocation of system and user stacks */
@@ -1370,14 +1386,23 @@ static int create_user_task_with_args(uint8_t* elf_buffer, uint32_t elf_size,
         if (kstack) pmm_free_page(kstack);
         if (ustack) pmm_free_page(ustack);
         if (pd) pmm_free_page(pd);
+        tasks[id].state = 0;
         kprintf("Error: Out of physical memory.\n");
         return -1;
     }
     for(int i = 0; i < 1024; i++) pd[i] = kernel_page_directory[i];
 
+    tasks[id].code_page = NULL;
     tasks[id].page_directory = pd;
     tasks[id].user_stack = (void*)ustack;
     tasks[id].kernel_stack = (void*)kstack;
+    tasks[id].waiting_on = NULL;
+    tasks[id].wait_node.task = &tasks[id];
+    tasks[id].wait_node.next = NULL;
+    for (int f = 0; f < MAX_OPEN_FILES; f++) {
+        tasks[id].open_files[f].is_used = 0;
+        tasks[id].open_files[f].node = NULL;
+    }
 
     /* 5. Load PT_LOAD segments */
     uint32_t max_vaddr = 0;
@@ -1485,7 +1510,6 @@ static int create_user_task_with_args(uint8_t* elf_buffer, uint32_t elf_size,
     
     tasks[id].id = id;
     tasks[id].uid = current_uid;
-    tasks[id].state = 2; 
     tasks[id].is_background = 0;
     tasks[id].waiting_on = NULL;
     tasks[id].wait_node.task = &tasks[id];
@@ -1504,6 +1528,7 @@ static int create_user_task_with_args(uint8_t* elf_buffer, uint32_t elf_size,
         }
     }
 
+    tasks[id].state = 2;
     return id; 
 }
 
