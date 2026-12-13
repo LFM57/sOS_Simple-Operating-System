@@ -103,6 +103,7 @@ static int resize_preview_w = 0;
 static int resize_preview_h = 0;
 static window_t* mouse_capture_window = NULL;
 static uint8_t mouse_capture_buttons = 0;
+static window_t* mouse_hover_window = NULL;
 
 #define MIN_WIN_W 120
 #define MIN_WIN_H 80
@@ -299,6 +300,7 @@ void gui_init(void) {
     resize_edges = 0;
     mouse_capture_window = NULL;
     mouse_capture_buttons = 0;
+    mouse_hover_window = NULL;
     screen_dirty_count = 0;
     mq_head = 0;
     mq_tail = 0;
@@ -364,6 +366,7 @@ void gui_lock_screen(void) {
     resize_edges = 0;
     mouse_capture_window = NULL;
     mouse_capture_buttons = 0;
+    mouse_hover_window = NULL;
     lkq_head = 0;
     lkq_tail = 0;
     lock_pass_len = 0;
@@ -774,6 +777,9 @@ void gui_destroy_window(int win_id) {
     if (mouse_capture_window == win) {
         mouse_capture_window = NULL;
         mouse_capture_buttons = 0;
+    }
+    if (mouse_hover_window == win) {
+        mouse_hover_window = NULL;
     }
     if (ctx_menu_type == CTX_MENU_WINDOW && ctx_menu_win_id == win_id) {
         int cmx, cmy, cmw, cmh;
@@ -1277,6 +1283,7 @@ void gui_show_login_screen(void) {
     resize_edges = 0;
     mouse_capture_window = NULL;
     mouse_capture_buttons = 0;
+    mouse_hover_window = NULL;
     login_to_text_shell = 0;
     lkq_head = 0;
     lkq_tail = 0;
@@ -1505,10 +1512,6 @@ static void deliver_captured_mouse_up(int mx, int my, uint8_t button) {
 
     int rx = mx - target->x;
     int ry = my - target->y;
-    if (rx < 0) rx = 0;
-    if (ry < 0) ry = 0;
-    if (rx >= target->width) rx = target->width - 1;
-    if (ry >= target->height) ry = target->height - 1;
 
     gui_event_t ev = {0};
     ev.type = GUI_EVENT_MOUSE_UP;
@@ -1516,6 +1519,18 @@ static void deliver_captured_mouse_up(int mx, int my, uint8_t button) {
     ev.y = ry;
     ev.button = button;
     gui_push_event(target, &ev);
+
+    if (mouse_capture_buttons == 0) {
+        int inside = (rx >= 0 && rx < target->width && ry >= 0 && ry < target->height);
+        if (!inside && mouse_hover_window == target) {
+            mouse_hover_window = NULL;
+            gui_event_t leave_ev = {0};
+            leave_ev.type = GUI_EVENT_MOUSE_LEAVE;
+            leave_ev.x = -1;
+            leave_ev.y = -1;
+            gui_push_event(target, &leave_ev);
+        }
+    }
 }
 
 static void gui_minimize_window(window_t* w) {
@@ -1537,6 +1552,9 @@ static void gui_minimize_window(window_t* w) {
     if (mouse_capture_window == w) {
         mouse_capture_window = NULL;
         mouse_capture_buttons = 0;
+    }
+    if (mouse_hover_window == w) {
+        mouse_hover_window = NULL;
     }
     if (is_gui_login || is_gui_locked) {
         gui_full_dirty = 1;
@@ -1842,17 +1860,41 @@ static void handle_mouse_step(int mx, int my, uint8_t buttons, int dz) {
                 gui_dirty_screen_rect(old_fx, old_fy, old_fw, old_fh);
                 gui_dirty_screen_rect(new_fx, new_fy, new_fw, new_fh);
             }
-        } else if (!start_menu_open && ctx_menu_type == CTX_MENU_NONE &&
-                   my < (int)g_height - TASKBAR_HEIGHT) {
-            window_t* top = gui_get_focused_window();
-            if (top && mx >= top->x && mx < top->x + top->width &&
-                my >= top->y && my < top->y + top->height) {
+        } else if (mouse_capture_window && mouse_capture_window->is_used) {
+            gui_event_t ev = {0};
+            ev.type = GUI_EVENT_MOUSE_MOVE;
+            ev.x = mx - mouse_capture_window->x;
+            ev.y = my - mouse_capture_window->y;
+            ev.button = buttons;
+            gui_push_event(mouse_capture_window, &ev);
+        } else {
+            window_t* new_hover = NULL;
+            if (!start_menu_open && ctx_menu_type == CTX_MENU_NONE &&
+                my < (int)g_height - TASKBAR_HEIGHT) {
+                window_t* top = gui_get_focused_window();
+                if (top && mx >= top->x && mx < top->x + top->width &&
+                    my >= top->y && my < top->y + top->height) {
+                    new_hover = top;
+                }
+            }
+            if (mouse_hover_window && mouse_hover_window != new_hover) {
+                if (mouse_hover_window->is_used) {
+                    gui_event_t leave_ev = {0};
+                    leave_ev.type = GUI_EVENT_MOUSE_LEAVE;
+                    leave_ev.x = -1;
+                    leave_ev.y = -1;
+                    leave_ev.button = buttons;
+                    gui_push_event(mouse_hover_window, &leave_ev);
+                }
+            }
+            mouse_hover_window = new_hover;
+            if (new_hover) {
                 gui_event_t ev = {0};
                 ev.type = GUI_EVENT_MOUSE_MOVE;
-                ev.x = mx - top->x;
-                ev.y = my - top->y;
+                ev.x = mx - new_hover->x;
+                ev.y = my - new_hover->y;
                 ev.button = buttons;
-                gui_push_event(top, &ev);
+                gui_push_event(new_hover, &ev);
             }
         }
         gui_dirty = 1;
@@ -2898,6 +2940,7 @@ static void gui_teardown(void) {
     resize_edges = 0;
     mouse_capture_window = NULL;
     mouse_capture_buttons = 0;
+    mouse_hover_window = NULL;
     gui_compositor_tid = -1;
     mouse_set_callback(NULL);
     irq_restore(eflags);

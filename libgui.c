@@ -165,6 +165,11 @@ int lg_button_handle_event(lg_button_t* btn, const gui_event_t* ev, int* out_dir
             btn->hovered = inside;
             if (out_dirty) *out_dirty = 1;
         }
+    } else if (ev->type == GUI_EVENT_MOUSE_LEAVE) {
+        if (btn->hovered) {
+            btn->hovered = 0;
+            if (out_dirty) *out_dirty = 1;
+        }
     } else if (ev->type == GUI_EVENT_MOUSE_DOWN && ev->button == 1) {
         if (inside && !btn->pressed) {
             btn->pressed = 1;

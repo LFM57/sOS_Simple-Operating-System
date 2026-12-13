@@ -147,7 +147,8 @@ typedef enum {
     GUI_EVENT_KEY_PRESS,
     GUI_EVENT_WINDOW_CLOSE,
     GUI_EVENT_MOUSE_SCROLL,
-    GUI_EVENT_WINDOW_RESIZE
+    GUI_EVENT_WINDOW_RESIZE,
+    GUI_EVENT_MOUSE_LEAVE
 } gui_event_type_t;
 
 typedef struct {
