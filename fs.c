@@ -1067,6 +1067,12 @@ void fs_mkdir(const char* dirname) {
     /* Save this new directory to its new disk space */
     uint32_t new_sec_lba = data_start + ((free_cluster - 2) * sectors_per_cluster);
     ata_write_sector(new_sec_lba, new_dir_sec);
+    if (sectors_per_cluster > 1) {
+        for (int i = 0; i < 512; i++) new_dir_sec[i] = 0;
+        for (uint8_t s = 1; s < sectors_per_cluster; s++) {
+            ata_write_sector(new_sec_lba + s, new_dir_sec);
+        }
+    }
     kfree(new_dir_sec);
 }
 
